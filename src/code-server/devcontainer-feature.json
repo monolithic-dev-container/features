@@ -1,0 +1,33 @@
+{
+    "id": "code-server",
+    "version": "1.0.0",
+    "name": "code-server (supervised)",
+    "description": "Installs code-server and runs it under the supervisord of the Monolithic Dev Container base image, also in its safe mode.",
+    "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/code-server",
+    "licenseURL": "https://github.com/monolithic-dev-container/features/blob/main/LICENSE",
+    "keywords": [
+        "code-server",
+        "supervisord",
+        "monolithic-dev-container"
+    ],
+    "options": {
+        "version": {
+            "type": "string",
+            "proposals": [
+                "4.151.0"
+            ],
+            "default": "4.151.0",
+            "description": "code-server version, installed from the .deb on its GitHub releases. The default version is checked against a pinned SHA-256."
+        },
+        "port": {
+            "type": "string",
+            "default": "4035",
+            "description": "Default port code-server listens on (bound to 0.0.0.0). MDC_CODE_SERVER_PORT set on the container when it starts overrides it."
+        },
+        "secretsFile": {
+            "type": "string",
+            "default": "",
+            "description": "Optional file of KEY=VALUE lines loaded into code-server's environment when it starts, for tokens that must stay out of the repository and the image (for example ~/.secrets/code-server.env). Empty: nothing is loaded."
+        }
+    }
+}

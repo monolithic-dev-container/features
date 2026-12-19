@@ -1,6 +1,107 @@
 # monolithic-dev-container/features
 
-[Dev Container Features](https://containers.dev/implementors/features/) for the Monolithic Dev Container base image (`ghcr.io/monolithic-dev-container/base`). Each Feature installs one long-running service and registers it with the base image's process manager.
+[Dev Container Features](https://containers.dev/implementors/features/) for the Monolithic Dev Container base image (`ghcr.io/monolithic-dev-container/base`). Each Feature installs one long-running service and registers it with the base image's supervisord or process-compose, so you pick the services you want in `devcontainer.json` and get fixes by bumping the Feature version.
+
+| Feature | Registry | What it adds |
+| --- | --- | --- |
+| [`code-server`](src/code-server) | `ghcr.io/monolithic-dev-container/features/code-server` | code-server under supervisord, also in the base image's safe mode |
+
+## Usage
+
+```jsonc
+{
+  "image": "ghcr.io/monolithic-dev-container/base@sha256:<digest>",
+  "features": {
+    "ghcr.io/monolithic-dev-container/features/code-server:1": {
+      "port": "4035",
+      "secretsFile": "~/.secrets/code-server.env"
+    }
+  }
+}
+```
+
+`devcontainer-lock.json` pins each Feature by SHA-256; `devcontainer outdated` and `devcontainer upgrade` move it forward.
+
+Options are written into the image when it is built and act as defaults. Every port a Feature listens on can also be changed when the container starts, by setting that Feature's port variable on the container (for example `MDC_CODE_SERVER_PORT`), with no rebuild.
+
+### Without Dev Container tools at run time
+
+Features are applied only when the image is built, and only by Dev Container tools such as `devcontainer build`; `docker build` or `docker compose build` of a Dockerfile does not apply them. So building and running are split into two layers:
+
+1. **The finished image**: the base image plus the chosen Features, built with `devcontainer build` from one `devcontainer.json` (and its `devcontainer-lock.json`, which pins every Feature). It can be built in either of two places, and both give the same Features at the same versions:
+   - **On each machine**: `devcontainer build --workspace-folder <folder with that devcontainer.json> --image-name mdc-features:local`
+   - **In CI**: the same command in a workflow, which then publishes the image.
+2. **The second layer**: each setup (VS Code on a Mac, Docker Compose on Linux, a Kubernetes Pod) has its own Dockerfile that starts `FROM` the finished image and adds only what belongs to that setup, such as the user and its UID. Compose builds that Dockerfile as before; a Pod runs the image built from it.
+
+One value, `MDC_IMAGE`, says which finished image the second layer starts from, so switching between the two places changes nothing else:
+
+```dockerfile
+ARG MDC_IMAGE
+FROM ${MDC_IMAGE}
+# setup-specific layers, e.g. the user and its UID
+```
+
+```yaml
+# docker-compose.yml
+services:
+  dev:
+    build:
+      args:
+        MDC_IMAGE: ${MDC_IMAGE}
+```
+
+| Built | `MDC_IMAGE` |
+| --- | --- |
+| On this machine | `mdc-features:local` |
+| In CI | the published image, pinned by digest (`<registry>/<name>@sha256:<digest>`) |
+
+The entrypoint stays the base image's `/init`, so the services the Features added start under `docker run`, Compose and Pods alike. Run-time values go in as environment variables on the container, for example `MDC_CODE_SERVER_PORT`. `devcontainer.json` settings that only Dev Container tools apply at run time (`forwardPorts`, `containerEnv`, `mounts` and the like) do nothing there; give the same values as Compose keys, Pod fields or `docker run` flags.
+
+## Contract with the base image
+
+The base image writes a contract version to `/etc/mdc/contract`. Every Feature here checks it in `install.sh` and stops the build when the base is older than it needs. Contract 1 provides:
+
+| Path | Used for |
+| --- | --- |
+| `/etc/supervisor/features.d/*.conf` | supervisord programs added by Features |
+| `/etc/supervisor/safe.d/*.conf` | programs that also run in the base image's safe mode |
+| `/etc/process-compose/features.d/*.yaml` | process-compose processes added by Features |
+
+Your own repository's `workloads/supervisord/conf.d/*.conf` and `workloads/process-compose/*.yaml` are read after the Feature files, so the same `[program:<name>]` section with one key there overrides that key of a Feature's program. See the base image's README for details.
+
+## code-server
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `version` | `4.151.0` | Version installed from the `.deb` on code-server's GitHub releases. The default is checked against a pinned SHA-256; other versions are not checked. |
+| `port` | `4035` | Port code-server listens on, bound to `0.0.0.0`, unless `MDC_CODE_SERVER_PORT` is set on the container when it starts. |
+| `secretsFile` | (empty) | File of `KEY=VALUE` lines loaded into code-server's environment when it starts, e.g. `~/.secrets/code-server.env` for tokens that must stay out of the repository and the image. The file is read line by line (never sourced), nothing is expanded, values are never logged, and it is made readable by its owner only. If it is missing or cannot be secured, code-server starts without it. |
+
+code-server runs as `$UNAME` in `/home/$UNAME/$MDC_REPO_ROOT` with `--auth password`; set `PASSWORD` or `HASHED_PASSWORD` in the secrets file, or code-server uses the password in its own `~/.config/code-server/config.yaml`. Logs go to `/var/log/supervisor/code-server.log`.
+
+| Variable on the container | Effect |
+| --- | --- |
+| `MDC_CODE_SERVER_PORT` | Port code-server listens on, read each time it starts (1 to 65535; otherwise it does not start). Overrides the `port` option. code-server also sees it as `CODE_SERVER_PORT`. |
+
+## Development
+
+- `src/<id>/` holds `devcontainer-feature.json` and `install.sh`; `test/<id>/` holds `test.sh` (default options) and `scenarios.json` with one script per scenario.
+- `.github/base-image` is the base image the tests build on, pinned by index digest. Bump it when a new base is published.
+- Run the tests locally with the [Dev Container CLI](https://github.com/devcontainers/cli):
+
+  ```sh
+  export MDC_BASE_IMAGE="$(cat .github/base-image)"
+  devcontainer features test --project-folder . --features code-server --base-image "$MDC_BASE_IMAGE"
+  ```
+
+## Checks and releases
+
+| Workflow | When | What |
+| --- | --- | --- |
+| `validate.yml` | pull requests, `main` | Schema check of every `devcontainer-feature.json` (`devcontainers/action`, validate only) |
+| `test.yml` | pull requests, `main`, by hand | `devcontainer features test` on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64) |
+| `forbidden-words.yml` | pull requests, `main` | Stages 1-2 of the clean-room check: every commit of every ref, and the tree of every branch, tag and the pull request's merge commit. It calls the shared `verify-published.yml` of `monolithic-dev-container/images`, pinned by commit SHA; the word list is the `FORBIDDEN_PATTERN` secret and is not stored here. |
+| `release.yml` | a GitHub release is published | Runs the forbidden-word check and the tests again, publishes every Feature to GHCR with `devcontainers/action`, then checks each published Feature without credentials (manifest and annotations, and every file in its tar layer) with the same shared workflow. Packages take this repository's visibility (public). |
 
 ## License
 
