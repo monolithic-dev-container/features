@@ -26,7 +26,7 @@ Options are written into the image when it is built and act as defaults. Every p
 
 ### Without Dev Container tools at run time
 
-Features are applied only when the image is built. The result is an ordinary image whose entrypoint is still the base image's `/init`, so it runs the same way with `docker run`, Docker Compose or a Kubernetes Pod:
+Features are applied only when the image is built, and only by Dev Container tools such as `devcontainer build`; `docker build` or `docker compose build` of a Dockerfile does not apply them. The result is an ordinary image whose entrypoint is still the base image's `/init`, so it runs the same way with `docker run`, Docker Compose or a Kubernetes Pod:
 
 ```sh
 devcontainer build --workspace-folder . --image-name my-mdc:latest
