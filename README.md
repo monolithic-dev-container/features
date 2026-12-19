@@ -26,15 +26,34 @@ Options are written into the image when it is built and act as defaults. Every p
 
 ### Without Dev Container tools at run time
 
-Features are applied only when the image is built, and only by Dev Container tools such as `devcontainer build`; `docker build` or `docker compose build` of a Dockerfile does not apply them. So building and running are split:
+Features are applied only when the image is built, and only by Dev Container tools such as `devcontainer build`; `docker build` or `docker compose build` of a Dockerfile does not apply them. So building and running are split into two layers:
 
-1. CI builds the base image with the chosen Features using `devcontainer build` and publishes that image.
-2. Each setup (VS Code on a Mac, Docker Compose on Linux, a Kubernetes Pod) has its own Dockerfile that starts `FROM` the published image, pinned by digest, and adds only what belongs to that setup, such as the user and its UID. Compose builds that Dockerfile as before; a Pod runs the image built from it.
+1. **The finished image**: the base image plus the chosen Features, built with `devcontainer build` from one `devcontainer.json` (and its `devcontainer-lock.json`, which pins every Feature). It can be built in either of two places, and both give the same Features at the same versions:
+   - **On each machine**: `devcontainer build --workspace-folder <folder with that devcontainer.json> --image-name mdc-features:local`
+   - **In CI**: the same command in a workflow, which then publishes the image.
+2. **The second layer**: each setup (VS Code on a Mac, Docker Compose on Linux, a Kubernetes Pod) has its own Dockerfile that starts `FROM` the finished image and adds only what belongs to that setup, such as the user and its UID. Compose builds that Dockerfile as before; a Pod runs the image built from it.
+
+One value, `MDC_IMAGE`, says which finished image the second layer starts from, so switching between the two places changes nothing else:
 
 ```dockerfile
-FROM <published image with Features>@sha256:<digest>
+ARG MDC_IMAGE
+FROM ${MDC_IMAGE}
 # setup-specific layers, e.g. the user and its UID
 ```
+
+```yaml
+# docker-compose.yml
+services:
+  dev:
+    build:
+      args:
+        MDC_IMAGE: ${MDC_IMAGE}
+```
+
+| Built | `MDC_IMAGE` |
+| --- | --- |
+| On this machine | `mdc-features:local` |
+| In CI | the published image, pinned by digest (`<registry>/<name>@sha256:<digest>`) |
 
 The entrypoint stays the base image's `/init`, so the services the Features added start under `docker run`, Compose and Pods alike. Run-time values go in as environment variables on the container, for example `MDC_CODE_SERVER_PORT`. `devcontainer.json` settings that only Dev Container tools apply at run time (`forwardPorts`, `containerEnv`, `mounts` and the like) do nothing there; give the same values as Compose keys, Pod fields or `docker run` flags.
 
