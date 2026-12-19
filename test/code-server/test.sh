@@ -28,7 +28,9 @@ check "code-server is installed at the default version" bash -c "[ \"\$(dpkg-que
 check "launcher is executable" test -x /usr/local/share/mdc-features/code-server/start.sh
 check "snippet in features.d" test -f /etc/supervisor/features.d/code-server.conf
 check "snippet in safe.d" test -f /etc/supervisor/safe.d/code-server.conf
-check "default port in the snippet" grep -q 'MDC_CODE_SERVER_PORT="4035"' /etc/supervisor/features.d/code-server.conf
+check "default port in the launcher" grep -q 'MDC_CODE_SERVER_PORT:-4035}' /usr/local/share/mdc-features/code-server/start.sh
+check "port not fixed in the snippet" bash -c "! grep -q PORT /etc/supervisor/features.d/code-server.conf"
+check "port not fixed in the safe-mode snippet" bash -c "! grep -q PORT /etc/supervisor/safe.d/code-server.conf"
 check "no secrets file by default" grep -q 'MDC_CODE_SERVER_SECRETS_FILE=""' /etc/supervisor/features.d/code-server.conf
 check "supervisor module found" test -n "$py"
 check "layered config loads and has code-server" bash -c "$(declare -f programs_of); py='$py'; programs_of /etc/supervisor/mdc-layered.conf | grep -qw code-server"

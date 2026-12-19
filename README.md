@@ -22,6 +22,25 @@
 
 `devcontainer-lock.json` pins each Feature by SHA-256; `devcontainer outdated` and `devcontainer upgrade` move it forward.
 
+Options are written into the image when it is built and act as defaults. Every port a Feature listens on can also be changed when the container starts, by setting that Feature's port variable on the container (for example `MDC_CODE_SERVER_PORT`), with no rebuild.
+
+### Without Dev Container tools at run time
+
+Features are applied only when the image is built. The result is an ordinary image whose entrypoint is still the base image's `/init`, so it runs the same way with `docker run`, Docker Compose or a Kubernetes Pod:
+
+```sh
+devcontainer build --workspace-folder . --image-name my-mdc:latest
+docker run -d \
+  -e UNAME=mdc -e GNAME=mdc -e MDC_REPO_ROOT=workspace \
+  -v "$PWD":/home/mdc/workspace \
+  -e MDC_CODE_SERVER_PORT=8443 -p 8443:8443 \
+  my-mdc:latest
+```
+
+`UNAME`, `GNAME` and `MDC_REPO_ROOT` are the user, group and repository directory the base image's services run with; the base image's own tests start it the same way.
+
+`devcontainer.json` settings that only Dev Container tools apply at run time (`forwardPorts`, `containerEnv`, `mounts` and the like) do nothing there; give the same values as `docker run` flags, Compose keys or Pod fields.
+
 ## Contract with the base image
 
 The base image writes a contract version to `/etc/mdc/contract`. Every Feature here checks it in `install.sh` and stops the build when the base is older than it needs. Contract 1 provides:
@@ -39,10 +58,14 @@ Your own repository's `workloads/supervisord/conf.d/*.conf` and `workloads/proce
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `version` | `4.151.0` | Version installed from the `.deb` on code-server's GitHub releases. The default is checked against a pinned SHA-256; other versions are not checked. |
-| `port` | `4035` | Port code-server listens on, bound to `0.0.0.0`. |
+| `port` | `4035` | Port code-server listens on, bound to `0.0.0.0`, unless `MDC_CODE_SERVER_PORT` is set on the container when it starts. |
 | `secretsFile` | (empty) | File of `KEY=VALUE` lines loaded into code-server's environment when it starts, e.g. `~/.secrets/code-server.env` for tokens that must stay out of the repository and the image. The file is read line by line (never sourced), nothing is expanded, values are never logged, and it is made readable by its owner only. If it is missing or cannot be secured, code-server starts without it. |
 
 code-server runs as `$UNAME` in `/home/$UNAME/$MDC_REPO_ROOT` with `--auth password`; set `PASSWORD` or `HASHED_PASSWORD` in the secrets file, or code-server uses the password in its own `~/.config/code-server/config.yaml`. Logs go to `/var/log/supervisor/code-server.log`.
+
+| Variable on the container | Effect |
+| --- | --- |
+| `MDC_CODE_SERVER_PORT` | Port code-server listens on, read each time it starts (1 to 65535; otherwise it does not start). Overrides the `port` option. code-server also sees it as `CODE_SERVER_PORT`. |
 
 ## Development
 

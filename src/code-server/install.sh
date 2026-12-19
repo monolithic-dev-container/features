@@ -85,7 +85,9 @@ cat > "${LAUNCHER}" <<'LAUNCHER_EOF'
 #!/usr/bin/env bash
 # Starts code-server under supervisord (installed by the code-server Feature).
 #
-# MDC_CODE_SERVER_PORT          port to listen on
+# MDC_CODE_SERVER_PORT          port to listen on. Taken from the container's
+#                               environment when set there, otherwise the
+#                               Feature's port option (written in below).
 # MDC_CODE_SERVER_SECRETS_FILE  optional file of KEY=VALUE lines to load first.
 #                               A leading ~/ means the user's home directory.
 #
@@ -96,7 +98,13 @@ cat > "${LAUNCHER}" <<'LAUNCHER_EOF'
 # code-server from starting.
 set -euo pipefail
 
-port="${MDC_CODE_SERVER_PORT:-4035}"
+port="${MDC_CODE_SERVER_PORT:-__MDC_DEFAULT_PORT__}"
+if ! [[ "${port}" =~ ^[0-9]+$ ]] || [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
+    echo "code-server: MDC_CODE_SERVER_PORT must be a number from 1 to 65535 (got: ${port})" >&2
+    exit 1
+fi
+# Kept for tools that read the port code-server listens on.
+export CODE_SERVER_PORT="${port}"
 secrets="${MDC_CODE_SERVER_SECRETS_FILE:-}"
 # shellcheck disable=SC2088  # a literal "~/" from the option, expanded here on purpose
 case "${secrets}" in
@@ -145,10 +153,13 @@ fi
 
 exec code-server --bind-addr "0.0.0.0:${port}" --auth password "$@"
 LAUNCHER_EOF
+sed -i "s/__MDC_DEFAULT_PORT__/${PORT}/" "${LAUNCHER}"
 chmod 755 "${LAUNCHER}"
 
 # 5. supervisord snippets. %(ENV_UNAME)s and %(ENV_MDC_REPO_ROOT)s are expanded by
-#    supervisord when the container starts.
+#    supervisord when the container starts. The port is not set here: the
+#    launcher inherits the container's environment through supervisord, so
+#    MDC_CODE_SERVER_PORT set on the container changes it without a rebuild.
 cat > /etc/supervisor/features.d/code-server.conf <<CONF_EOF
 # Written by the code-server Feature (ghcr.io/monolithic-dev-container/features/code-server).
 # To change a value for yourself, put [program:code-server] with only that key in
@@ -160,7 +171,7 @@ directory=/home/%(ENV_UNAME)s/%(ENV_MDC_REPO_ROOT)s
 autostart=true
 autorestart=false
 priority=10
-environment=HOME="/home/%(ENV_UNAME)s",CODE_SERVER_PORT="${PORT}",MDC_CODE_SERVER_PORT="${PORT}",MDC_CODE_SERVER_SECRETS_FILE="${SECRETS_FILE}"
+environment=HOME="/home/%(ENV_UNAME)s",MDC_CODE_SERVER_SECRETS_FILE="${SECRETS_FILE}"
 stdout_logfile=/var/log/supervisor/code-server.log
 stdout_logfile_maxbytes=10MB
 stdout_logfile_backups=3
@@ -179,7 +190,7 @@ user=%(ENV_UNAME)s
 autostart=true
 autorestart=false
 priority=10
-environment=HOME="/home/%(ENV_UNAME)s",CODE_SERVER_PORT="${PORT}",MDC_CODE_SERVER_PORT="${PORT}",MDC_CODE_SERVER_SECRETS_FILE="${SECRETS_FILE}"
+environment=HOME="/home/%(ENV_UNAME)s",MDC_CODE_SERVER_SECRETS_FILE="${SECRETS_FILE}"
 stdout_logfile=/dev/stdout
 stdout_logfile_maxbytes=0
 stderr_logfile=/dev/stderr

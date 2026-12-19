@@ -22,7 +22,7 @@
         "port": {
             "type": "string",
             "default": "4035",
-            "description": "Port code-server listens on (bound to 0.0.0.0)."
+            "description": "Default port code-server listens on (bound to 0.0.0.0). MDC_CODE_SERVER_PORT set on the container when it starts overrides it."
         },
         "secretsFile": {
             "type": "string",
