@@ -1,0 +1,27 @@
+name: Validate
+
+# Schema check of every devcontainer-feature.json. Publishes nothing.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate devcontainer-feature.json
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate
+        uses: devcontainers/action@v1
+        with:
+          validate-only: "true"
+          base-path-to-features: ./src

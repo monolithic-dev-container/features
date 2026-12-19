@@ -1,0 +1,102 @@
+name: Test
+
+# Builds each Feature on top of the Monolithic Dev Container base image with
+# `devcontainer features test`, natively on amd64 and arm64 runners, and runs
+# test/<feature>/*.sh inside the result.
+#
+# The base image is pinned by index digest in .github/base-image (one line).
+# Bump that line when a new base is published. A manual run can test another
+# base without changing the file.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "Base image pinned by index digest (empty: .github/base-image)"
+        required: false
+        type: string
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  DEVCONTAINER_CLI_VERSION: 0.93.0
+
+jobs:
+  test:
+    name: ${{ matrix.feature }} (${{ matrix.platform.arch }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        feature:
+          - code-server
+        platform:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Choose the base image
+        env:
+          INPUT_BASE_IMAGE: ${{ inputs.base_image }}
+        run: |
+          set -euo pipefail
+          base="${INPUT_BASE_IMAGE:-}"
+          if [ -z "${base}" ]; then
+            base="$(tr -d '[:space:]' < .github/base-image)"
+          fi
+          if [[ ! "${base}" =~ ^ghcr\.io/monolithic-dev-container/base@sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: the base image must be ghcr.io/monolithic-dev-container/base@sha256:<64 hex>" >&2
+            exit 1
+          fi
+          echo "MDC_BASE_IMAGE=${base}" >> "${GITHUB_ENV}"
+          echo "Base image: ${base}"
+
+      # The base image is about 3.3 GB compressed. Free the same space as
+      # build-base.yml in the images repository does before pulling it.
+      - name: Free disk space
+        run: |
+          echo "=== Disk usage before cleanup ==="
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/.ghcup
+          docker image prune -af || true
+          echo "=== Disk usage after cleanup ==="
+          df -h /
+
+      - name: Pull the base image
+        run: |
+          set -euo pipefail
+          time docker pull "${MDC_BASE_IMAGE}"
+          docker image ls --format '{{.Repository}}@{{.Digest}} {{.Size}}' | grep monolithic-dev-container/base || true
+          echo "=== Disk usage after pull ==="
+          df -h /
+
+      - name: Install the Dev Container CLI
+        run: npm install -g "@devcontainers/cli@${DEVCONTAINER_CLI_VERSION}"
+
+      # test/<feature>/scenarios.json reads the base image from ${localEnv:MDC_BASE_IMAGE}.
+      - name: Test ${{ matrix.feature }}
+        env:
+          FEATURE: ${{ matrix.feature }}
+        run: devcontainer features test --project-folder . --features "${FEATURE}" --base-image "${MDC_BASE_IMAGE}"
+
+      - name: Disk usage at the end
+        if: always()
+        run: df -h /

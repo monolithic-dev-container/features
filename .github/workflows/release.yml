@@ -1,0 +1,105 @@
+name: Release
+
+# Publishes every Feature under src/ to ghcr.io/monolithic-dev-container/features/<id>
+# when a GitHub release is published. Each Feature gets the tags of its own
+# devcontainer-feature.json version (1, 1.0, 1.0.0, latest) and a git tag.
+#
+# Packages that a workflow creates take the visibility of this repository
+# (public), so nothing is published unless the forbidden-word check and the
+# tests pass first. After publishing, each Feature is checked again as the
+# public sees it (stage 3: manifest and annotations, stage 5: every file in
+# the tar layer), with the shared workflow of monolithic-dev-container/images.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  forbidden-words:
+    name: Forbidden words (stages 1-2)
+    uses: monolithic-dev-container/images/.github/workflows/verify-published.yml@01f2bf790a4ed85e61209175a81c5adbc52538d5
+    with:
+      kind: feature
+      artifact: ""
+    secrets: inherit
+
+  test:
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    name: Publish Features
+    needs: [forbidden-words, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Publish
+        uses: devcontainers/action@v1
+        with:
+          publish-features: "true"
+          base-path-to-features: ./src
+          generate-docs: "false"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Finds the digest of each Feature version just published, without
+  # registry credentials, so the check below sees what the public sees.
+  resolve:
+    name: Resolve published digests
+    needs: publish
+    runs-on: ubuntu-24.04
+    outputs:
+      artifacts: ${{ steps.resolve.outputs.artifacts }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve
+        id: resolve
+        run: |
+          set -euo pipefail
+          namespace="${GITHUB_REPOSITORY,,}"
+          artifacts="[]"
+          for meta in src/*/devcontainer-feature.json; do
+            id="$(jq -r .id "${meta}")"
+            version="$(jq -r .version "${meta}")"
+            repo="${namespace}/${id}"
+            token="$(curl -fsSL "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r .token)"
+            digest="$(curl -fsSI \
+              -H "Authorization: Bearer ${token}" \
+              -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+              "https://ghcr.io/v2/${repo}/manifests/${version}" \
+              | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }')"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "ERROR: no digest for ghcr.io/${repo}:${version}" >&2
+              exit 1
+            fi
+            echo "ghcr.io/${repo}:${version} -> ${digest}"
+            artifacts="$(jq -c --arg a "ghcr.io/${repo}@${digest}" '. + [$a]' <<< "${artifacts}")"
+          done
+          echo "artifacts=${artifacts}" >> "${GITHUB_OUTPUT}"
+
+  verify-published:
+    name: Verify published
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        artifact: ${{ fromJSON(needs.resolve.outputs.artifacts) }}
+    uses: monolithic-dev-container/images/.github/workflows/verify-published.yml@01f2bf790a4ed85e61209175a81c5adbc52538d5
+    with:
+      kind: feature
+      artifact: ${{ matrix.artifact }}
+    secrets: inherit

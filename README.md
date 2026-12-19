@@ -1,6 +1,68 @@
 # monolithic-dev-container/features
 
-[Dev Container Features](https://containers.dev/implementors/features/) for the Monolithic Dev Container base image (`ghcr.io/monolithic-dev-container/base`). Each Feature installs one long-running service and registers it with the base image's process manager.
+[Dev Container Features](https://containers.dev/implementors/features/) for the Monolithic Dev Container base image (`ghcr.io/monolithic-dev-container/base`). Each Feature installs one long-running service and registers it with the base image's supervisord or process-compose, so you pick the services you want in `devcontainer.json` and get fixes by bumping the Feature version.
+
+| Feature | Registry | What it adds |
+| --- | --- | --- |
+| [`code-server`](src/code-server) | `ghcr.io/monolithic-dev-container/features/code-server` | code-server under supervisord, also in the base image's safe mode |
+
+## Usage
+
+```jsonc
+{
+  "image": "ghcr.io/monolithic-dev-container/base@sha256:<digest>",
+  "features": {
+    "ghcr.io/monolithic-dev-container/features/code-server:1": {
+      "port": "4035",
+      "secretsFile": "~/.secrets/code-server.env"
+    }
+  }
+}
+```
+
+`devcontainer-lock.json` pins each Feature by SHA-256; `devcontainer outdated` and `devcontainer upgrade` move it forward.
+
+## Contract with the base image
+
+The base image writes a contract version to `/etc/mdc/contract`. Every Feature here checks it in `install.sh` and stops the build when the base is older than it needs. Contract 1 provides:
+
+| Path | Used for |
+| --- | --- |
+| `/etc/supervisor/features.d/*.conf` | supervisord programs added by Features |
+| `/etc/supervisor/safe.d/*.conf` | programs that also run in the base image's safe mode |
+| `/etc/process-compose/features.d/*.yaml` | process-compose processes added by Features |
+
+Your own repository's `workloads/supervisord/conf.d/*.conf` and `workloads/process-compose/*.yaml` are read after the Feature files, so the same `[program:<name>]` section with one key there overrides that key of a Feature's program. See the base image's README for details.
+
+## code-server
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `version` | `4.151.0` | Version installed from the `.deb` on code-server's GitHub releases. The default is checked against a pinned SHA-256; other versions are not checked. |
+| `port` | `4035` | Port code-server listens on, bound to `0.0.0.0`. |
+| `secretsFile` | (empty) | File of `KEY=VALUE` lines loaded into code-server's environment when it starts, e.g. `~/.secrets/code-server.env` for tokens that must stay out of the repository and the image. The file is read line by line (never sourced), nothing is expanded, values are never logged, and it is made readable by its owner only. If it is missing or cannot be secured, code-server starts without it. |
+
+code-server runs as `$UNAME` in `/home/$UNAME/$MDC_REPO_ROOT` with `--auth password`; set `PASSWORD` or `HASHED_PASSWORD` in the secrets file, or code-server uses the password in its own `~/.config/code-server/config.yaml`. Logs go to `/var/log/supervisor/code-server.log`.
+
+## Development
+
+- `src/<id>/` holds `devcontainer-feature.json` and `install.sh`; `test/<id>/` holds `test.sh` (default options) and `scenarios.json` with one script per scenario.
+- `.github/base-image` is the base image the tests build on, pinned by index digest. Bump it when a new base is published.
+- Run the tests locally with the [Dev Container CLI](https://github.com/devcontainers/cli):
+
+  ```sh
+  export MDC_BASE_IMAGE="$(cat .github/base-image)"
+  devcontainer features test --project-folder . --features code-server --base-image "$MDC_BASE_IMAGE"
+  ```
+
+## Checks and releases
+
+| Workflow | When | What |
+| --- | --- | --- |
+| `validate.yml` | pull requests, `main` | Schema check of every `devcontainer-feature.json` (`devcontainers/action`, validate only) |
+| `test.yml` | pull requests, `main`, by hand | `devcontainer features test` on `ubuntu-24.04` (amd64) and `ubuntu-24.04-arm` (arm64) |
+| `forbidden-words.yml` | pull requests, `main` | Stages 1-2 of the clean-room check: every commit of every ref, and the tree of every branch, tag and the pull request's merge commit. It calls the shared `verify-published.yml` of `monolithic-dev-container/images`, pinned by commit SHA; the word list is the `FORBIDDEN_PATTERN` secret and is not stored here. |
+| `release.yml` | a GitHub release is published | Runs the forbidden-word check and the tests again, publishes every Feature to GHCR with `devcontainers/action`, then checks each published Feature without credentials (manifest and annotations, and every file in its tar layer) with the same shared workflow. Packages take this repository's visibility (public). |
 
 ## License
 

@@ -1,0 +1,28 @@
+name: Forbidden words (stages 1-2)
+
+# Stages 1-2 of the clean-room check of the monolithic-dev-container
+# organization, run on this repository before anything is published from it:
+# every commit of every ref (stage 1) and the tree of every branch, tag and the
+# pull request's merge commit (stage 2).
+#
+# The check is the shared workflow of monolithic-dev-container/images, pinned
+# by commit SHA. The pattern comes from the FORBIDDEN_PATTERN secret and is
+# never written to this repository. Logs show only counts, PASS/FAIL and where
+# the hits are.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  forbidden-words:
+    name: Stages 1-2
+    uses: monolithic-dev-container/images/.github/workflows/verify-published.yml@01f2bf790a4ed85e61209175a81c5adbc52538d5
+    with:
+      kind: feature
+      artifact: ""
+    secrets: inherit

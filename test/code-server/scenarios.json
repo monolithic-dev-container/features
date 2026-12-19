@@ -1,0 +1,11 @@
+{
+    "port_and_secrets_file": {
+        "image": "${localEnv:MDC_BASE_IMAGE}",
+        "features": {
+            "code-server": {
+                "port": "8443",
+                "secretsFile": "~/.secrets/code-server.env"
+            }
+        }
+    }
+}
