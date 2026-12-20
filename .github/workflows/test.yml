@@ -38,6 +38,7 @@ jobs:
           - sshd
           - docker-socket
           - encrypted-dirs
+          - host-repos
         platform:
           - arch: amd64
             runner: ubuntu-24.04
