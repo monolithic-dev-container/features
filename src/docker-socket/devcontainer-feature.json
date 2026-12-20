@@ -1,0 +1,21 @@
+{
+    "id": "docker-socket",
+    "version": "1.0.0",
+    "name": "Docker CLI with the host's Docker socket",
+    "description": "Installs the Docker CLI (with the compose and buildx plugins) and an s6 service that relays a Docker socket mounted from the host to /var/run/docker.sock, owned by root:docker, so the host socket's group ID never has to be baked into the image.",
+    "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/docker-socket",
+    "licenseURL": "https://github.com/monolithic-dev-container/features/blob/main/LICENSE",
+    "keywords": [
+        "docker",
+        "docker-outside-of-docker",
+        "s6-overlay",
+        "monolithic-dev-container"
+    ],
+    "options": {
+        "hostSocket": {
+            "type": "string",
+            "default": "/var/run/docker-host.sock",
+            "description": "Path inside the container where the host's Docker socket is mounted. With nothing mounted there (for example in a Kubernetes Pod), the relay waits and does nothing."
+        }
+    }
+}

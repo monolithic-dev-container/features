@@ -1,0 +1,113 @@
+#!/bin/bash
+set -euo pipefail
+
+# =============================================================================
+# crypt-rewrap
+# 旧 crypt-setup で作った暗号化ディレクトリの gocryptfs.conf を、ランダムな
+# パスワードで包み直す（データは再暗号化しない）
+#
+# 背景:
+#   gocryptfs は -init -masterkey でも、マスターキーを stdin のパスワードで包んで
+#   gocryptfs.conf に保存する。旧 crypt-setup はこのパスワードに固定の文字列を
+#   使っていたため、その文字列を知っている人は age の秘密鍵なしにマウントできる。
+#   このスクリプトは gocryptfs -passwd で包み直し、固定の文字列では開けなくする。
+#   新しいパスワードは保存しない。開ける経路は <name>.masterkey.age だけになる。
+#
+# 安全のための確認（どれかに失敗したら gocryptfs.conf を元に戻して止まる）:
+#   1. 旧パスワードで開けて、ファイル名の一覧が取れる（対象であることの確認）
+#   2. 包み直したあと、age で復号したマスターキーで開いた一覧が 1 と一致する
+#   3. 包み直したあと、旧パスワードでは開けない
+#
+# Usage:
+#   crypt-rewrap <directory-name>
+#   CRYPT_OLD_PASSWORD=... crypt-rewrap <directory-name>   # 旧パスワードが違う場合
+# =============================================================================
+
+if [ $# -ne 1 ]; then
+  echo "Usage: $0 <directory-name>" >&2
+  exit 2
+fi
+
+BASE_NAME="${1%/}"
+BASE_NAME="${BASE_NAME%.plain}"
+BASE_NAME="${BASE_NAME%.encrypted}"
+ENCRYPTED_DIR="${BASE_NAME}.encrypted"
+MASTERKEY_FILE="${BASE_NAME}.masterkey.age"
+CONF="${ENCRYPTED_DIR}/gocryptfs.conf"
+OLD_PASSWORD="${CRYPT_OLD_PASSWORD:-gocryptfs-managed-by-age}"
+
+for cmd in age gocryptfs openssl; do
+  command -v "$cmd" >/dev/null 2>&1 || { echo "ERROR: $cmd is not installed" >&2; exit 1; }
+done
+[ -f "$CONF" ] || { echo "ERROR: not found: $CONF" >&2; exit 1; }
+[ -f "$MASTERKEY_FILE" ] || { echo "ERROR: not found: $MASTERKEY_FILE" >&2; exit 1; }
+
+fuse_unmount() {
+  if command -v fusermount3 >/dev/null 2>&1; then fusermount3 -u "$1"
+  elif command -v fusermount >/dev/null 2>&1; then fusermount -u "$1"
+  else sudo umount "$1"; fi
+}
+
+WORK="$(mktemp -d)"
+MNT="${WORK}/mnt"
+mkdir -p "$MNT"
+cleanup() {
+  mountpoint -q "$MNT" 2>/dev/null && fuse_unmount "$MNT" || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+# 読み取り専用でマウントし、ファイル名の一覧（中身は読まない）を返す
+listing_with_password() {
+  printf '%s\n' "$1" | gocryptfs -q -nosyslog -ro "$ENCRYPTED_DIR" "$MNT" >/dev/null 2>&1 || return 1
+  (cd "$MNT" && find . | sort) || { fuse_unmount "$MNT"; return 1; }
+  fuse_unmount "$MNT"
+}
+listing_with_masterkey() {
+  printf '%s\n' "$1" | gocryptfs -q -nosyslog -ro -masterkey=stdin "$ENCRYPTED_DIR" "$MNT" >/dev/null 2>&1 || return 1
+  (cd "$MNT" && find . | sort) || { fuse_unmount "$MNT"; return 1; }
+  fuse_unmount "$MNT"
+}
+
+# 1. 旧パスワードで開けるか
+if ! before="$(listing_with_password "$OLD_PASSWORD")"; then
+  echo "Skip: $ENCRYPTED_DIR does not open with the old password (already rewrapped, or not made by the old crypt-setup)."
+  exit 0
+fi
+
+MASTERKEY=""
+for key_file in ~/.ssh/id_ed25519 ~/.ssh/id_rsa ~/.ssh/id_ecdsa; do
+  if [ -f "$key_file" ] && MASTERKEY="$(age --decrypt -i "$key_file" "$MASTERKEY_FILE" 2>/dev/null)"; then
+    break
+  fi
+done
+if [ -z "$MASTERKEY" ]; then
+  echo "ERROR: could not decrypt $MASTERKEY_FILE with your SSH key; you need access to rewrap it." >&2
+  exit 1
+fi
+
+cp -p "$CONF" "${WORK}/gocryptfs.conf.bak"
+restore() {
+  cp -p "${WORK}/gocryptfs.conf.bak" "$CONF"
+  echo "ERROR: $1; restored the original gocryptfs.conf" >&2
+  exit 1
+}
+
+# 2. 包み直し（新しいパスワードは保存しない）
+NEW_PASSWORD="$(openssl rand -hex 32)"
+printf '%s\n%s\n' "$OLD_PASSWORD" "$NEW_PASSWORD" | gocryptfs -passwd -q -nosyslog "$ENCRYPTED_DIR" >/dev/null 2>&1 \
+  || restore "gocryptfs -passwd failed"
+unset NEW_PASSWORD
+
+after="$(listing_with_masterkey "$MASTERKEY")" || restore "could not mount with the master key after rewrapping"
+unset MASTERKEY
+[ "$before" = "$after" ] || restore "file listing differs between the old password and the master key"
+
+# 3. 旧パスワードでは開けないこと
+if listing_with_password "$OLD_PASSWORD" >/dev/null; then
+  restore "the old password still opens it"
+fi
+
+echo "Rewrapped: $CONF"
+echo "Commit it:"
+echo "  git add $CONF"

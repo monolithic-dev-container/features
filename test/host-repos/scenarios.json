@@ -1,0 +1,11 @@
+{
+    "absolute_paths": {
+        "image": "${localEnv:MDC_BASE_IMAGE}",
+        "features": {
+            "host-repos": {
+                "mountsFile": "/etc/mdc-repos/mounts.json",
+                "refreshScript": "/etc/mdc-repos/refresh.sh"
+            }
+        }
+    }
+}

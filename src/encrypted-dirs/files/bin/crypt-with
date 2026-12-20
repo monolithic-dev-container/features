@@ -1,0 +1,61 @@
+#!/bin/bash
+set -euo pipefail
+
+# =============================================================================
+# crypt-with
+# 暗号化ディレクトリを 1 件だけマウントしてコマンドを実行し、終わったら外す
+#
+# 多数の暗号化ディレクトリを横断して読むとき（grep など）に使う。
+# gocryptfs は 1 マウント 1 プロセスで十数スレッドを常駐させるので、一度に全部
+# マウントするとコンテナのプロセス数の上限（pids_limit）を使い切り、他のサービスが
+# fork できなくなる。1 件ずつマウント・実行・解除を通せば、同時に開くのは常に 1 件になる。
+#
+# 実行前からマウントされていたものは外さない（人が開いている作業を邪魔しない）。
+#
+# Usage:
+#   crypt-with <directory-name> -- <command> [args...]
+#
+# Example:
+#   for d in $(find mtg -name '*.encrypted' | sed 's/\.encrypted$//'); do
+#     crypt-with "$d" -- grep -rn "keyword" "$d.plain"
+#   done
+# =============================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ $# -lt 3 ] || [ "$2" != "--" ]; then
+  echo "Usage: $0 <directory-name> -- <command> [args...]" >&2
+  exit 2
+fi
+
+BASE_NAME="${1%/}"
+BASE_NAME="${BASE_NAME%.plain}"
+BASE_NAME="${BASE_NAME%.encrypted}"
+PLAIN_DIR="${BASE_NAME}.plain"
+shift 2
+
+is_mounted() {
+  local target
+  target="$(readlink -f "$PLAIN_DIR" 2>/dev/null || echo "$PLAIN_DIR")"
+  awk -v t="$target" '$5 == t && / - fuse\.gocryptfs / { found = 1 } END { exit !found }' /proc/self/mountinfo 2>/dev/null
+}
+
+was_mounted=0
+is_mounted && was_mounted=1
+
+if [ "$was_mounted" -eq 0 ]; then
+  "${SCRIPT_DIR}/crypt-mount" "$BASE_NAME" >/dev/null
+fi
+
+# shellcheck disable=SC2329  # run by the trap below
+cleanup() {
+  if [ "$was_mounted" -eq 0 ] && is_mounted; then
+    "${SCRIPT_DIR}/crypt-umount" "$BASE_NAME" >/dev/null || \
+      echo "WARNING: could not unmount $PLAIN_DIR (still in use?)" >&2
+  fi
+}
+trap cleanup EXIT
+
+status=0
+"$@" || status=$?
+exit "$status"

@@ -35,6 +35,10 @@ jobs:
       matrix:
         feature:
           - code-server
+          - sshd
+          - docker-socket
+          - encrypted-dirs
+          - host-repos
         platform:
           - arch: amd64
             runner: ubuntu-24.04

@@ -1,0 +1,12 @@
+{
+    "port_and_paths": {
+        "image": "${localEnv:MDC_BASE_IMAGE}",
+        "features": {
+            "sshd": {
+                "port": "2022",
+                "hostKeyDir": "/srv/ssh-host-keys",
+                "authorizedKeysFile": "/etc/mdc-ssh/authorized_keys"
+            }
+        }
+    }
+}
