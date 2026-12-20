@@ -1,0 +1,10 @@
+{
+    "host_socket": {
+        "image": "${localEnv:MDC_BASE_IMAGE}",
+        "features": {
+            "docker-socket": {
+                "hostSocket": "/run/host/docker.sock"
+            }
+        }
+    }
+}

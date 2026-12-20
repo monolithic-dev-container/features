@@ -1,0 +1,31 @@
+{
+    "id": "sshd",
+    "version": "1.0.0",
+    "name": "SSH server (supervised)",
+    "description": "Installs the OpenSSH server and runs it under the supervisord of the Monolithic Dev Container base image, with key-only login. Unlike a Feature that starts sshd from its entrypoint, it also starts in a Kubernetes Pod, where Feature entrypoints do not run.",
+    "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/sshd",
+    "licenseURL": "https://github.com/monolithic-dev-container/features/blob/main/LICENSE",
+    "keywords": [
+        "ssh",
+        "sshd",
+        "supervisord",
+        "monolithic-dev-container"
+    ],
+    "options": {
+        "port": {
+            "type": "string",
+            "default": "2222",
+            "description": "Default port sshd listens on. MDC_SSHD_PORT set on the container when it starts overrides it."
+        },
+        "hostKeyDir": {
+            "type": "string",
+            "default": "/var/lib/mdc-sshd",
+            "description": "Directory for the host keys. They are generated when the container first starts, never in the image. Point it at a persistent volume (for example in a Pod) to keep the same host keys across restarts."
+        },
+        "authorizedKeysFile": {
+            "type": "string",
+            "default": ".ssh/authorized_keys",
+            "description": "AuthorizedKeysFile of sshd: relative to the user's home directory, or absolute (for example a Secret mounted in a Pod)."
+        }
+    }
+}

@@ -35,6 +35,8 @@ jobs:
       matrix:
         feature:
           - code-server
+          - sshd
+          - docker-socket
         platform:
           - arch: amd64
             runner: ubuntu-24.04
