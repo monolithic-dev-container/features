@@ -1,0 +1,13 @@
+{
+    "with_fuse": {
+        "image": "${localEnv:MDC_BASE_IMAGE}",
+        "runArgs": ["--device=/dev/fuse", "--cap-add=SYS_ADMIN", "--security-opt=apparmor:unconfined"],
+        "features": {
+            "encrypted-dirs": {
+                "autofsTimeout": "120",
+                "mountCeiling": "7",
+                "reaperIntervalSeconds": "60"
+            }
+        }
+    }
+}

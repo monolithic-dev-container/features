@@ -7,6 +7,7 @@
 | [`code-server`](src/code-server) | `ghcr.io/monolithic-dev-container/features/code-server` | code-server under supervisord, also in the base image's safe mode |
 | [`sshd`](src/sshd) | `ghcr.io/monolithic-dev-container/features/sshd` | OpenSSH server under supervisord, key-only login, host keys made when the container first starts. Starts in a Kubernetes Pod too |
 | [`docker-socket`](src/docker-socket) | `ghcr.io/monolithic-dev-container/features/docker-socket` | Docker CLI (compose, buildx) and an s6 relay from the host's Docker socket to `/var/run/docker.sock` as root:docker |
+| [`encrypted-dirs`](src/encrypted-dirs) | `ghcr.io/monolithic-dev-container/features/encrypted-dirs` | Directories kept encrypted with gocryptfs, master key wrapped by age for SSH keys; autofs mounts `<name>.plain` on access, `crypt-*` commands by hand. Needs `/dev/fuse` and `SYS_ADMIN` |
 
 ## Usage
 

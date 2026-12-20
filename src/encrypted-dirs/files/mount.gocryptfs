@@ -1,0 +1,191 @@
+#!/bin/bash
+set -euo pipefail
+args=()
+MOUNTPOINT=""
+for arg in "$@"; do
+  if [ "$arg" != "-n" ]; then
+    args+=("$arg")
+  fi
+  if [[ "$arg" == *".plain" ]]; then
+    MOUNTPOINT="$arg"
+  fi
+done
+
+# 同時マウント数の上限。上限に達したら、最も古いマウントを外してから通す。
+#
+# autofs はパス解決を受けるたびにマウントするので、リポジトリ全体を走査する
+# ツールが 1 回動くだけで登録済みの全アーカイブがマウントされる。gocryptfs は
+# 1 マウント 1 プロセスで約 12 スレッドを常駐させるため、366 件で約 4,400
+# スレッドとなり、コンテナの pids_limit 4096 を使い切る。枯渇したときに機能を
+# 失うのは gocryptfs ではなく、その後 fork しようとした nginx や supervisord
+# である。
+#
+# ここは autofs 経由の全マウントが必ず通る唯一の点なので、上限をここで守る。
+# 走査ツール側の除外設定は、新しいツールが増えるたびに人が書き足す必要があり、
+# 不変条件を人の記憶に預けることになる。
+#
+# 既定値 100 の根拠: 100 マウント = 約 1,200 スレッドで pids_limit 4096 の
+# 約 29% にとどまり、残りは他サービスの fork に使える。人が同時に開く会議録が
+# 100 件を超えることは運用上ない。値を変えるときは /etc/crypt-mount-ceiling に
+# 数値だけを書く（再ビルド不要）。
+#
+# 一括マウントのスクリプトが持つ上限（例: CRYPT_MAX_MOUNTS）とは別物である。あちらは
+# 一括マウントスクリプトの中だけで効く上限で、こちらは経路を問わない全体の上限。
+CEILING="${CRYPT_MOUNT_CEILING:-}"
+if [ -z "$CEILING" ] && [ -r /etc/crypt-mount-ceiling ]; then
+    CEILING="$(tr -cd '0-9' < /etc/crypt-mount-ceiling)"
+fi
+CEILING="${CEILING:-100}"
+
+log_ceiling_event() {
+    printf '%s crypt-mount-ceiling %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" \
+        >> /var/log/crypt-mount-ceiling.log 2>/dev/null || true
+}
+
+count_gocryptfs_mounts() {
+    grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo || true
+}
+
+# 上限に達したときに拒否すると、走査が埋めた枠のせいで人が開いた 1 件が弾かれる。
+# autofs は helper の失敗を ENOENT に変換するため、利用者には「ディレクトリはあるのに
+# 開けない」としか見えない。しかも枠は返らない。autofs の expire は最終アクセスからの
+# 経過で判定するので、走査が触り続けている限り期限切れにならないからである。
+#
+# そこで拒否ではなく、最も古いマウントを外してから通す。同時マウント数は上限を超えず、
+# 走査は上限の中で回るだけになり、直近に開いた 1 件は必ず生き残る。外した .plain は
+# 次にアクセスされた時点で autofs が張り直すので、失われるのはマウントであって内容ではない。
+#
+# 2026-09-09 実測: gocryptfs デーモンがデッドロックすると umount(2) は D state
+# (uninterruptible) のまま無期限に戻らない。`timeout` は D state の子プロセスを
+# シグナルで止められないため、`timeout 5 umount` は保険にならず、この関数を呼んだ
+# automount 自身が固まって以後の全マウント要求を巻き込んで止める（実際に 3 件、
+# 最長 16 時間超のハングを sudo kill -9 でのみ復旧した）。
+# 健全な umount は 0.05 秒前後で返るので、2 秒待って戻らない
+# 呼び出しは正常系ではなく無応答デーモンとみなし、umount の完了を待たずに
+# デーモンを SIGKILL してから次へ進む。FUSE はサーバ側プロセスが消えると保留中の
+# 要求へ ECONNABORTED を返し、カーネルが強制アンマウントするため、umount(2) の
+# 完了を待つ必要はない。
+evict_one() {
+    local mp="$1" pid="$2" wait_deciseconds="${CRYPT_EVICT_WAIT_DECISECONDS:-20}"
+    local u_pid waited=0 status
+
+    umount "$mp" >/dev/null 2>&1 &
+    u_pid=$!
+
+    while [ "$waited" -lt "$wait_deciseconds" ]; do
+        if ! kill -0 "$u_pid" 2>/dev/null; then
+            if wait "$u_pid" 2>/dev/null; then
+                status=0
+            else
+                status=$?
+            fi
+            return "$status"
+        fi
+        sleep 0.2
+        waited=$((waited + 2))
+    done
+
+    log_ceiling_event "unresponsive gocryptfs pid=$pid mp=$mp: umount did not return within $((wait_deciseconds / 10))s, killing daemon instead of waiting"
+    kill -9 "$pid" 2>/dev/null || true
+    return 0
+}
+
+evict_oldest_mounts() {
+    local needed="$1" evicted=0 pid line start mp
+
+    # gocryptfs のプロセス開始時刻（/proc/<pid>/stat の 22 番目 starttime）が古い順に
+    # 並べる。comm が括弧と空白を含みうるので、閉じ括弧までを落としてから数える。
+    while read -r start pid mp; do
+        [ "$evicted" -ge "$needed" ] && break
+        [ -z "$mp" ] && continue
+        [ "$mp" = "$MOUNTPOINT" ] && continue
+        if evict_one "$mp" "$pid"; then
+            evicted=$((evicted + 1))
+            log_ceiling_event "evicted $mp to admit $MOUNTPOINT"
+        fi
+    done < <(
+        for pid in $(pgrep -x gocryptfs 2>/dev/null || true); do
+            [ -r "/proc/$pid/stat" ] || continue
+            start="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')"
+            [ -n "$start" ] || continue
+            # cmdline は NUL 区切り。末尾側の .plain 引数がマウントポイントである。
+            line="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep '\.plain$' | tail -1)"
+            [ -n "$line" ] || continue
+            printf '%s %s %s\n' "$start" "$pid" "$line"
+        done | sort -n -k1,1
+    )
+
+    echo "$evicted"
+}
+
+CURRENT_MOUNTS="$(count_gocryptfs_mounts)"
+if [ "${CURRENT_MOUNTS:-0}" -ge "$CEILING" ]; then
+    evict_oldest_mounts "$((CURRENT_MOUNTS - CEILING + 1))" >/dev/null
+    CURRENT_MOUNTS="$(count_gocryptfs_mounts)"
+fi
+
+if [ "${CURRENT_MOUNTS:-0}" -ge "$CEILING" ]; then
+    # 全マウントが使用中で 1 件も外せなかった場合だけ拒否する。automount は mount
+    # helper の stderr を捨てるため、拒否した事実がどこにも残らない。上限に達した
+    # .plain は「空のディレクトリ」に見えるだけなので、ファイルへ残す。
+    MESSAGE="refused $MOUNTPOINT: ${CURRENT_MOUNTS} gocryptfs mounts already exist and none could be evicted (ceiling ${CEILING})"
+    echo "Error: $MESSAGE" >&2
+    echo "All existing mounts are busy. Use crypt-with for batch processing, or raise /etc/crypt-mount-ceiling." >&2
+    log_ceiling_event "$MESSAGE"
+    exit 1
+fi
+
+if [[ "$MOUNTPOINT" == *".plain" ]]; then
+    BASE_NAME="${MOUNTPOINT%.plain}"
+    
+    if [ ! -f "${BASE_NAME}.masterkey.age" ]; then
+        echo "Error: Masterkey file ${BASE_NAME}.masterkey.age not found." >&2
+        exit 1
+    fi
+    
+    TARGET_USER=$(echo "$MOUNTPOINT" | awk -F'/' '{print $3}')
+    if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" == "root" ] || [ ! -d "/home/$TARGET_USER" ]; then
+        echo "Error: Cannot determine valid user from mountpoint $MOUNTPOINT" >&2
+        exit 1
+    fi
+    
+    KEY=$(sudo -H -u "$TARGET_USER" bash -c '
+        set -euo pipefail
+        export PATH="/mise/installs/python/3.12/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+        AGE_ARGS=()
+        for key in /home/"$1"/.ssh/id_ed25519 /home/"$1"/.ssh/id_rsa /home/"$1"/.ssh/id_ecdsa; do
+            if [ -f "$key" ]; then
+                AGE_ARGS+=("-i" "$key")
+            fi
+        done
+        age --decrypt "${AGE_ARGS[@]}" "$2" | tr -d "\n"
+    ' -- "$TARGET_USER" "${BASE_NAME}.masterkey.age")
+    
+    # 平文側の所有者を利用者へ固定する。Lima の virtiofs（macOS ホスト）は所有者を
+    # 「その inode へ直前にアクセスしたプロセスの uid」で返すため、root で動く
+    # gocryptfs が触った暗号文はすべて root 所有に見える。gocryptfs は暗号文の
+    # 所有者をそのまま平文へ写し、カーネルは default_permissions でその値を使って
+    # 権限を判定するので、固定しないと利用者は .plain へ書き込めない。
+    # 固定は暗号文が virtiofs 上にあるときだけ行う。-force_owner を渡すと gocryptfs は
+    # 新しい暗号文を呼び出し元へ chown しなくなり（v2.6.1 mount.go の PreserveOwner）、
+    # Linux ホストでは作業ツリーに root 所有の暗号文が残るため。
+    OWNER="$(id -u "$TARGET_USER"):$(id -g "$TARGET_USER")"
+
+    FINAL_ARGS=()
+    for arg in "${args[@]}"; do
+        if [[ "$arg" == *".encrypted" ]]; then
+            if [ "$(findmnt -no FSTYPE -T "$arg" 2>/dev/null)" = "virtiofs" ]; then
+                FINAL_ARGS+=("-force_owner=$OWNER")
+            fi
+            FINAL_ARGS+=("-masterkey=stdin")
+            FINAL_ARGS+=("$arg")
+        else
+            FINAL_ARGS+=("$arg")
+        fi
+    done
+    
+    exec /usr/bin/gocryptfs "${FINAL_ARGS[@]}" <<< "$KEY"
+else
+    exec /usr/bin/gocryptfs "${args[@]}"
+fi
+

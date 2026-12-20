@@ -1,0 +1,69 @@
+#!/bin/bash
+set -euo pipefail
+
+# =============================================================================
+# crypt-umount-all
+# gocryptfs のマウントをまとめて外す
+#
+# 対象は /proc/self/mountinfo の fuse.gocryptfs だけである。autofs の待機用マウント
+# （種別 autofs）は外さない。それはマウントされていない状態の .plain であり、
+# 開けば autofs がまたマウントする。
+#
+# Usage:
+#   crypt-umount-all                 # すべて外す
+#   crypt-umount-all <path-filter>   # パスにこの文字列を含むものだけ
+#   crypt-umount-all --force [...]   # 使用中でも外す（lazy unmount。書き込み中のデータを失いうる）
+# =============================================================================
+
+FORCE=0
+FILTER=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1; shift ;;
+    -h|--help)
+      sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) FILTER="$1"; shift ;;
+  esac
+done
+
+fuse_unmount() {
+  local opts="-u"
+  [ "$FORCE" -eq 1 ] && opts="-uz"
+  if command -v fusermount3 >/dev/null 2>&1; then
+    fusermount3 "$opts" "$1"
+  elif command -v fusermount >/dev/null 2>&1; then
+    fusermount "$opts" "$1"
+  elif [ "$FORCE" -eq 1 ]; then
+    sudo umount -l "$1"
+  else
+    sudo umount "$1"
+  fi
+}
+
+mapfile -t targets < <(awk '/ - fuse\.gocryptfs / { print $5 }' /proc/self/mountinfo 2>/dev/null | sort -r)
+
+done_count=0
+fail_count=0
+for mp in "${targets[@]}"; do
+  [ -n "$mp" ] || continue
+  if [ -n "$FILTER" ] && [[ "$mp" != *"$FILTER"* ]]; then
+    continue
+  fi
+  if fuse_unmount "$mp" 2>/dev/null; then
+    echo "Unmounted: $mp"
+    done_count=$((done_count + 1))
+  else
+    echo "Failed to unmount: $mp" >&2
+    fail_count=$((fail_count + 1))
+  fi
+done
+
+if [ "$done_count" -eq 0 ] && [ "$fail_count" -eq 0 ]; then
+  echo "No matching mounts found to unmount."
+fi
+if [ "$fail_count" -gt 0 ]; then
+  echo "${fail_count} mount(s) are busy. Close the files, or retry with --force." >&2
+  exit 1
+fi

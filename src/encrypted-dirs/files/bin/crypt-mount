@@ -1,0 +1,174 @@
+#!/bin/bash
+set -euo pipefail
+
+# =============================================================================
+# crypt-mount
+# 暗号化ディレクトリを手でマウントするスクリプト
+#
+# 役割:
+#   1. age でマスターキーを復号（SSH秘密鍵）
+#   2. gocryptfs で暗号化ディレクトリをマウント
+#   3. *.plain/ ディレクトリで透過的にアクセス可能にする
+#
+# DevContainer の中では、*.plain/ を開くだけで autofs がマウントする（アクセス駆動）。
+# このスクリプトは、autofs が使えない環境（DevContainer の外、カーネルに autofs が
+# 無い環境）と、autofs のマップへまだ載っていない新しいディレクトリのために使う。
+#
+# 依存:
+#   - age (https://github.com/FiloSottile/age)
+#   - gocryptfs (https://github.com/rfjakob/gocryptfs)
+# =============================================================================
+
+usage() {
+  cat <<EOF
+Usage: $0 <directory-name>
+
+Example:
+  $0 notes/2025-12-15-review
+
+This will:
+  1. Decrypt master key using your SSH private key
+  2. Mount gocryptfs encrypted directory
+  3. You can work on <directory-name>.plain/
+
+The mount drops by itself after ${CRYPT_IDLE:-5m} without access.
+To unmount explicitly:
+  crypt-umount <directory-name>
+
+Required tools: age, gocryptfs
+EOF
+  exit 1
+}
+
+if [ $# -ne 1 ]; then
+  usage
+fi
+
+BASE_NAME="${1%/}"
+BASE_NAME="${BASE_NAME%.plain}"
+BASE_NAME="${BASE_NAME%.encrypted}"
+ENCRYPTED_DIR="${BASE_NAME}.encrypted"
+MASTERKEY_FILE="${BASE_NAME}.masterkey.age"
+PLAIN_DIR="${BASE_NAME}.plain"
+
+# 使われないまま放置されたマウントを自動で外すまでの時間（gocryptfs -idle）
+IDLE="${CRYPT_IDLE:-5m}"
+
+# 依存チェック
+for cmd in age gocryptfs; do
+  if ! command -v "$cmd" &> /dev/null; then
+    echo "ERROR: $cmd is not installed" >&2
+    exit 1
+  fi
+done
+
+# ファイル存在チェック
+if [ ! -d "$ENCRYPTED_DIR" ]; then
+  echo "ERROR: Encrypted directory not found: $ENCRYPTED_DIR" >&2
+  echo "Run crypt-setup first." >&2
+  exit 1
+fi
+
+if [ ! -f "$MASTERKEY_FILE" ]; then
+  echo "ERROR: Master key file not found: $MASTERKEY_FILE" >&2
+  exit 1
+fi
+
+# /proc/self/mountinfo で、このパスに載っているファイルシステムの種別を返す
+mount_types_at() {
+  local target
+  target="$(readlink -f "$1" 2>/dev/null || echo "$1")"
+  awk -v t="$target" '$5 == t { for (i = 7; i <= NF; i++) if ($i == "-") { print $(i + 1); break } }' \
+    /proc/self/mountinfo 2>/dev/null || true
+}
+
+# このパスに、指定した種別のマウントがあるか
+# （grep -q をパイプの後ろに置くと、pipefail のもとで SIGPIPE により誤判定しうるため、here-string で渡す）
+has_mount_type() {
+  grep -qx "$2" <<< "$(mount_types_at "$1")"
+}
+
+# マウント済みチェック
+if has_mount_type "$PLAIN_DIR" 'fuse.gocryptfs'; then
+  echo "Already mounted: $PLAIN_DIR"
+  exit 0
+fi
+
+# autofs が管理している .plain は、開けば autofs がマウントする。
+# ここへ手でマウントすると二重マウントになるので、触ってマウントさせるだけにする。
+if has_mount_type "$PLAIN_DIR" 'autofs'; then
+  if ls "$PLAIN_DIR" >/dev/null 2>&1 && has_mount_type "$PLAIN_DIR" 'fuse.gocryptfs'; then
+    echo "Mounted by autofs: $PLAIN_DIR"
+    exit 0
+  fi
+  echo "ERROR: autofs could not mount $PLAIN_DIR" >&2
+  echo "Check that your SSH key can decrypt $MASTERKEY_FILE (see the README)." >&2
+  exit 1
+fi
+
+# 1. age でマスターキーを復号（SSH秘密鍵）
+echo "Decrypting master key..."
+MASTERKEY=""
+for key_file in ~/.ssh/id_ed25519 ~/.ssh/id_rsa ~/.ssh/id_ecdsa; do
+  if [ -f "$key_file" ]; then
+    if MASTERKEY=$(age --decrypt -i "$key_file" "$MASTERKEY_FILE" 2>/dev/null); then
+      echo "  Decrypted with SSH key: $(basename "$key_file")"
+      break
+    fi
+  fi
+done
+
+if [ -z "$MASTERKEY" ]; then
+  echo "ERROR: Failed to decrypt master key" >&2
+  echo "Are you authorized to access this directory?" >&2
+  echo "" >&2
+  echo "Check your access with:" >&2
+  echo "  cat ${BASE_NAME}.users" >&2
+  echo "" >&2
+  echo "Your SSH public keys must be registered on GitHub." >&2
+  exit 1
+fi
+
+# 2. gocryptfs マウント
+# マスターキーは stdin で渡す。引数で渡すと、マウントしている間ずっと
+# 同じコンテナの ps（/proc/<pid>/cmdline）から読めてしまう。
+echo "Mounting encrypted directory..."
+mkdir -p "$PLAIN_DIR"
+# 絶対パスで渡す。マウント一覧や後始末（crypt-mount-reaper）がパスを解決しやすいように
+ENCRYPTED_ABS="$(readlink -f "$ENCRYPTED_DIR")"
+PLAIN_ABS="$(readlink -f "$PLAIN_DIR")"
+
+# gocryptfs は常駐するデーモンへ標準出力・標準エラーを引き継ぐ。呼び出し元の端末や
+# パイプをつかんだままにすると、`crypt-mount x | tee log` のような使い方で
+# パイプが閉じず、呼び出し側が終わらなくなる。そこで出力は一時ファイルへ逃がし、
+# 失敗したときだけ表示する。
+GOCRYPTFS_LOG="$(mktemp)"
+if printf '%s\n' "$MASTERKEY" | gocryptfs -q -nosyslog -idle "$IDLE" -masterkey=stdin "$ENCRYPTED_ABS" "$PLAIN_ABS" \
+     >"$GOCRYPTFS_LOG" 2>&1; then
+  unset MASTERKEY
+  rm -f "$GOCRYPTFS_LOG"
+  echo ""
+  echo "Mounted successfully!"
+  echo ""
+  echo "Work directory: $PLAIN_DIR/"
+  echo "(unmounts by itself after ${IDLE} without access)"
+  echo ""
+  echo "When done, unmount with:"
+  echo "  crypt-umount $BASE_NAME"
+  echo ""
+  echo "Then commit encrypted changes:"
+  echo "  git add $ENCRYPTED_DIR/"
+  echo "  git commit -m 'docs: update documents'"
+  echo "  git push"
+else
+  unset MASTERKEY
+  cat "$GOCRYPTFS_LOG" >&2
+  rm -f "$GOCRYPTFS_LOG"
+  echo "ERROR: Failed to mount" >&2
+  echo "" >&2
+  echo "Possible causes:" >&2
+  echo "  - FUSE not installed (Linux: sudo apt install fuse3, macOS: brew install macfuse)" >&2
+  echo "  - /dev/fuse not available" >&2
+  echo "  - $PLAIN_DIR is not empty" >&2
+  exit 1
+fi

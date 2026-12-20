@@ -37,6 +37,7 @@ jobs:
           - code-server
           - sshd
           - docker-socket
+          - encrypted-dirs
         platform:
           - arch: amd64
             runner: ubuntu-24.04

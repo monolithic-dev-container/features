@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! grep -q autofs /proc/filesystems; then
+  # If autofs setup was skipped, do not start the daemon.
+  # Sleep forever to prevent s6 from endlessly restarting an exiting longrun.
+  exec sleep infinity
+fi
+
+# Run the automount daemon in foreground for s6 longrun.
+exec automount -f
+

@@ -1,0 +1,32 @@
+{
+    "id": "encrypted-dirs",
+    "version": "1.0.0",
+    "name": "Encrypted directories (gocryptfs, age, autofs)",
+    "description": "Keeps directories of a repository encrypted with gocryptfs, with the master key wrapped by age for the users' SSH keys. Inside the container, opening <name>.plain mounts <name>.encrypted through autofs; crypt-* commands do it by hand. Needs /dev/fuse and SYS_ADMIN in the container.",
+    "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/encrypted-dirs",
+    "licenseURL": "https://github.com/monolithic-dev-container/features/blob/main/LICENSE",
+    "keywords": [
+        "gocryptfs",
+        "age",
+        "autofs",
+        "encryption",
+        "monolithic-dev-container"
+    ],
+    "options": {
+        "autofsTimeout": {
+            "type": "string",
+            "default": "300",
+            "description": "Seconds autofs keeps an unused .plain mounted before it unmounts it."
+        },
+        "mountCeiling": {
+            "type": "string",
+            "default": "100",
+            "description": "Most gocryptfs mounts at once through autofs. At the ceiling the oldest unused mount is unmounted first. Written to /etc/crypt-mount-ceiling, which can be changed without a rebuild."
+        },
+        "reaperIntervalSeconds": {
+            "type": "string",
+            "default": "300",
+            "description": "How often (30 or more seconds) the reaper under supervisord unmounts .plain mounts that nothing uses."
+        }
+    }
+}

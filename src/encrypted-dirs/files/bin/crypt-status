@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+
+# =============================================================================
+# crypt-status
+# いまマウントされている暗号化ディレクトリと、autofs の状態を表示する
+#
+# 出力:
+#   - gocryptfs のマウント（平文を見せている本体）の一覧と件数
+#   - 同時マウント数の上限（mount.gocryptfs が守る値）
+#   - autofs が使えるか、automount が動いているか、マップの登録件数
+# =============================================================================
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  echo "Usage: $0"
+  exit 0
+fi
+
+MAP_FILE="/etc/auto.crypt-direct"
+
+ceiling="${CRYPT_MOUNT_CEILING:-}"
+if [ -z "$ceiling" ] && [ -r /etc/crypt-mount-ceiling ]; then
+  ceiling="$(tr -cd '0-9' < /etc/crypt-mount-ceiling)"
+fi
+ceiling="${ceiling:-100}"
+
+echo "=== gocryptfs mounts ==="
+mounts="$(awk '/ - fuse\.gocryptfs / { print $5 }' /proc/self/mountinfo 2>/dev/null | sort || true)"
+if [ -n "$mounts" ]; then
+  printf '%s\n' "$mounts" | sed 's/^/  /'
+  count="$(printf '%s\n' "$mounts" | grep -c .)"
+else
+  echo "  (none)"
+  count=0
+fi
+echo "  total: ${count} / ceiling ${ceiling}"
+
+echo ""
+echo "=== autofs ==="
+if grep -qw autofs /proc/filesystems 2>/dev/null; then
+  echo "  kernel: autofs available"
+else
+  echo "  kernel: autofs NOT available (use crypt-mount by hand)"
+fi
+if pgrep -x automount >/dev/null 2>&1; then
+  echo "  automount: running"
+else
+  echo "  automount: not running"
+fi
+if [ -r "$MAP_FILE" ]; then
+  echo "  map entries: $(grep -c . "$MAP_FILE" || true) ($MAP_FILE)"
+else
+  echo "  map: $MAP_FILE not found"
+fi
+autofs_count="$(grep -c ' - autofs ' /proc/self/mountinfo 2>/dev/null || true)"
+echo "  autofs trigger mounts: ${autofs_count:-0}"
