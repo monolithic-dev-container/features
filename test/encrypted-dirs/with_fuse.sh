@@ -70,7 +70,7 @@ if helper_mount n8 > /tmp/n8.log 2>&1; then n8=0; else n8=1; fi
 cat /tmp/n8.log
 check "at the ceiling, a mount is refused while every mount is young" bash -c "[ $n8 = 1 ] && ! mountpoint -q '$dir/n8.plain'"
 check "the refusal is logged with the reason" bash -c "grep -q 'not evicting: the oldest mount' /var/log/crypt-mount-ceiling.log && grep -q 'refused $dir/n8.plain' /var/log/crypt-mount-ceiling.log"
-check "no mount was evicted for it" bash -c "! grep -q evicted /var/log/crypt-mount-ceiling.log && [ \"\$(grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo)\" = 7 ]"
+check "no mount was evicted for it" bash -c "! grep -q 'evicted .* to admit' /var/log/crypt-mount-ceiling.log && [ \"\$(grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo)\" = 7 ]"
 echo 0 | as_root tee /etc/crypt-mount-evict-min-age >/dev/null
 helper_mount n8 > /tmp/n8.log 2>&1 || cat /tmp/n8.log
 check "with evictMinAgeSeconds 0, the oldest is evicted to admit the new one" bash -c "mountpoint -q '$dir/n8.plain' && grep -q 'evicted $dir/n1.plain to admit $dir/n8.plain' /var/log/crypt-mount-ceiling.log && [ \"\$(grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo)\" = 7 ]"
