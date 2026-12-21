@@ -46,6 +46,21 @@ export out
 check "key login as $user on the port from MDC_SSHD_PORT" bash -c '[ "$out" = mdc ]'
 check "host keys generated at start, owner-only" bash -c "as_root() { if [ \"\$(id -u)\" = 0 ]; then \"\$@\"; else sudo \"\$@\"; fi; }; [ \"\$(as_root stat -c %a /var/lib/mdc-sshd/ssh_host_ed25519_key)\" = 600 ]"
 check "password login refused" bash -c "! ssh -p 2299 -o BatchMode=yes -o PreferredAuthentications=password -o PubkeyAuthentication=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null $user@127.0.0.1 true 2>/dev/null"
+# A k8s volume with fsGroup can add group read and write to the kept host keys (0660)
+# when the ownership of the volume's top does not match. sshd refuses a host key that
+# others can read. Restarting through the launcher must still serve the same keys.
+as_root pkill -f 'sshd -D -e -f /usr/local/share/mdc-features/sshd/sshd_config' || true
+sleep 1
+as_root sh -c 'chmod 660 /var/lib/mdc-sshd/ssh_host_*_key'
+as_root env MDC_SSHD_PORT=2299 "$launcher" > "$keys/sshd2.log" 2>&1 &
+for _ in $(seq 1 50); do
+    (exec 3<>/dev/tcp/127.0.0.1/2299) 2>/dev/null && break
+    sleep 0.2
+done
+out="$(ssh "${ssh_opts[@]}" "$user@127.0.0.1" 'id -un' 2>&1 || true)"
+export out
+cat "$keys/sshd2.log"
+check "host keys made group-readable by a volume are fixed at start, and sshd starts" bash -c "as_root() { if [ \"\$(id -u)\" = 0 ]; then \"\$@\"; else sudo \"\$@\"; fi; }; [ \"\$out\" = mdc ] && [ \"\$(as_root stat -c %a /var/lib/mdc-sshd/ssh_host_ed25519_key)\" = 600 ]"
 check "invalid port from the environment is refused" bash -c "! env MDC_SSHD_PORT=70000 '$launcher' >/dev/null 2>&1"
 
 as_root pkill -f 'sshd -D -e -f /usr/local/share/mdc-features/sshd/sshd_config' || true
