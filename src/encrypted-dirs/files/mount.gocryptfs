@@ -127,9 +127,14 @@ evict_one() {
     return 0
 }
 
-# 起動してからの秒数。starttime は起動からのクロック tick、/proc/uptime は起動からの秒。
+# 起動してからの秒数。starttime は起動からのクロック tick。/proc/uptime は lxcfs などが
+# コンテナの起動からの秒に差し替えることがあり、引くと負になって常に「若い」と判定されるので
+# 使わない。代わりに、いま起動したプロセス（/proc/self/stat を読む sed 自身）の starttime
+# （同じ時計）との差を取る。
 age_seconds_of_start() {
-    awk -v start="$1" -v hz="$(getconf CLK_TCK)" '{ printf "%d\n", $1 - start / hz }' /proc/uptime
+    local now
+    now="$(sed 's/^.*) //' /proc/self/stat | awk '{print $20}')"
+    awk -v start="$1" -v now="$now" -v hz="$(getconf CLK_TCK)" 'BEGIN { printf "%d\n", (now - start) / hz }'
 }
 
 evict_oldest_mounts() {
