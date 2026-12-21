@@ -52,5 +52,40 @@ check "a masked path that is not a mount point keeps its owner" bash -c '[ "$(st
 check "the refresh script ran with the user and the mounts file" grep -qx "user=mdc json=$repo/.devcontainer/tmp/repos-mounts.json" /tmp/host-repos-refresh
 check "running again changes nothing" bash -c "$(declare -f as_root run_wire); wire='$wire'; run_wire >/dev/null && [ \"\$(readlink /home/mdc/proj-a)\" = /srv/shared/proj-a ]"
 
-as_root rm -rf "$repo" /srv/shared /home/mdc/proj-a /home/mdc/proj-b /tmp/host-repos-refresh
+# --- The built-in mdc-refresh-repos (the repository has no refresh script) ---
+as_root rm -rf "$repo" /srv/shared /home/mdc/proj-a /home/mdc/proj-b /tmp/host-repos-refresh /home/mdc/repos
+check "mdc-refresh-repos on PATH" test -x /usr/local/bin/mdc-refresh-repos
+as_root mkdir -p "$repo/.devcontainer/tmp" /srv/ws/alpha /srv/ws/beta /srv/one /srv/hidden/gamma /home/mdc/repos/inside-only
+as_root ln -s /srv/ws/old /home/mdc/repos/old
+as_root ln -s /elsewhere/gone /home/mdc/repos/foreign
+as_root tee "$repo/.devcontainer/tmp/repos-mounts.json" > /dev/null <<'JSON'
+{
+  "masked": [],
+  "roots": [
+    { "name": "ws", "kind": "workspace", "path": "/srv/ws", "home_link": null },
+    { "name": "one", "kind": "repo", "path": "/srv/one", "home_link": null },
+    { "name": "hidden", "kind": "workspace", "path": "/srv/hidden", "home_link": null, "link": false }
+  ]
+}
+JSON
+out="$(run_wire)"
+export out
+check "workspace root: one link per directory" bash -c '[ "$(readlink /home/mdc/repos/alpha)" = /srv/ws/alpha ] && [ "$(readlink /home/mdc/repos/beta)" = /srv/ws/beta ]'
+check "repo root: one link by its name" bash -c '[ "$(readlink /home/mdc/repos/one)" = /srv/one ]'
+check "link false: no link" bash -c '[ ! -e /home/mdc/repos/gamma ] && [ ! -L /home/mdc/repos/hidden ]'
+check "links and ~/repos owned by the user" bash -c '[ "$(stat -c %U /home/mdc/repos/alpha)" = mdc ] && [ "$(stat -c %U /home/mdc/repos)" = mdc ]'
+check "a gone target inside a root is removed" bash -c '[ ! -L /home/mdc/repos/old ]'
+check "a gone target outside the roots is kept" bash -c '[ -L /home/mdc/repos/foreign ]'
+check "a real directory in ~/repos is kept and reported" bash -c '[ -d /home/mdc/repos/inside-only ] && grep -q "inside-only is not shared with the host" <<< "$out"'
+as_root mkdir -p /srv/ws/delta
+as_mdc() { as_root runuser -l mdc -c "$1"; }
+as_mdc "MDC_REPOS_MOUNTS_JSON=$repo/.devcontainer/tmp/repos-mounts.json mdc-refresh-repos" >/dev/null
+check "by hand as the user: a new clone appears" bash -c '[ "$(readlink /home/mdc/repos/delta)" = /srv/ws/delta ] && [ "$(stat -c %U /home/mdc/repos/delta)" = mdc ]'
+out="$(as_mdc "MDC_REPO_ROOT=host-repos-test mdc-refresh-repos")"
+export out
+check "by hand without arguments: finds the mounts file from MDC_REPO_ROOT" grep -q "repositories linked" <<< "$out"
+as_root rm -rf /srv/ws/beta
+check "running again removes the link to a deleted clone" bash -c "$(declare -f as_root run_wire); wire='$wire'; run_wire >/dev/null && [ ! -L /home/mdc/repos/beta ] && [ -L /home/mdc/repos/alpha ]"
+
+as_root rm -rf "$repo" /srv/shared /srv/ws /srv/one /srv/hidden /home/mdc/proj-a /home/mdc/proj-b /tmp/host-repos-refresh /home/mdc/repos
 reportResults
