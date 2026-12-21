@@ -31,11 +31,36 @@ done
 #
 # 一括マウントのスクリプトが持つ上限（例: CRYPT_MAX_MOUNTS）とは別物である。あちらは
 # 一括マウントスクリプトの中だけで効く上限で、こちらは経路を問わない全体の上限。
-CEILING="${CRYPT_MOUNT_CEILING:-}"
-if [ -z "$CEILING" ] && [ -r /etc/crypt-mount-ceiling ]; then
-    CEILING="$(tr -cd '0-9' < /etc/crypt-mount-ceiling)"
-fi
-CEILING="${CEILING:-100}"
+CEILING_LOG=/var/log/crypt-mount-ceiling.log
+
+# ログは 1 MiB を超えたら 1 世代だけ残して回す（走査が拒否され続けると 1 件ごとに 1 行増えるため）。
+log_ceiling_event() {
+    if [ -f "$CEILING_LOG" ] && [ "$(stat -c %s "$CEILING_LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+        mv -f "$CEILING_LOG" "$CEILING_LOG.1" 2>/dev/null || true
+    fi
+    printf '%s crypt-mount-ceiling %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" \
+        >> "$CEILING_LOG" 2>/dev/null || true
+}
+
+# 環境変数・ファイル・既定値の順に、数として読める最初の値を返す。数でない環境変数を
+# そのまま比較に渡すと、比較が if の条件の中で失敗して偽になり、上限や年齢の守りが黙って
+# 外れる。数でなければログに残して、次の値を使う。
+number_setting() {
+    local env_name="$1" env_value="$2" file="$3" default="$4" value=""
+    if [ -n "$env_value" ]; then
+        if [[ "$env_value" =~ ^[0-9]+$ ]]; then
+            echo "$env_value"
+            return
+        fi
+        log_ceiling_event "$env_name is not a number ($env_value); using ${file} or the default"
+    fi
+    if [ -r "$file" ]; then
+        value="$(tr -cd '0-9' < "$file")"
+    fi
+    echo "${value:-$default}"
+}
+
+CEILING="$(number_setting CRYPT_MOUNT_CEILING "${CRYPT_MOUNT_CEILING:-}" /etc/crypt-mount-ceiling 100)"
 
 # 上限で外してよいのは、開始から EVICT_MIN_AGE 秒以上たったマウントだけ（既定 60 秒、0 なら常に外す）。
 #
@@ -45,16 +70,7 @@ CEILING="${CEILING:-100}"
 # 以上 CPU を使い続けた。走査が開いたマウントはどれも数秒以内に開いたばかりなので、若いマウント
 # しかないときは外さずに拒否する。走査は上限で止まって短く終わり、拒否は下のログに残る。人が後で
 # 開く 1 件は、走査のマウントがこの秒数を過ぎていれば、今まで通り最も古いものを外して通る。
-EVICT_MIN_AGE="${CRYPT_EVICT_MIN_AGE_SECONDS:-}"
-if [ -z "$EVICT_MIN_AGE" ] && [ -r /etc/crypt-mount-evict-min-age ]; then
-    EVICT_MIN_AGE="$(tr -cd '0-9' < /etc/crypt-mount-evict-min-age)"
-fi
-EVICT_MIN_AGE="${EVICT_MIN_AGE:-60}"
-
-log_ceiling_event() {
-    printf '%s crypt-mount-ceiling %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" \
-        >> /var/log/crypt-mount-ceiling.log 2>/dev/null || true
-}
+EVICT_MIN_AGE="$(number_setting CRYPT_EVICT_MIN_AGE_SECONDS "${CRYPT_EVICT_MIN_AGE_SECONDS:-}" /etc/crypt-mount-evict-min-age 60)"
 
 count_gocryptfs_mounts() {
     grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo || true
@@ -66,8 +82,10 @@ count_gocryptfs_mounts() {
 # 経過で判定するので、走査が触り続けている限り期限切れにならないからである。
 #
 # そこで拒否ではなく、最も古いマウントを外してから通す。同時マウント数は上限を超えず、
-# 走査は上限の中で回るだけになり、直近に開いた 1 件は必ず生き残る。外した .plain は
-# 次にアクセスされた時点で autofs が張り直すので、失われるのはマウントであって内容ではない。
+# 直近に開いた 1 件は必ず生き残る。外した .plain は次にアクセスされた時点で autofs が
+# 張り直すので、失われるのはマウントであって内容ではない。
+# ただし、どのマウントも EVICT_MIN_AGE より若ければ外さずに拒否する（上の EVICT_MIN_AGE の
+# 注記）。走査が上限の中で回り続けないようにするためである。
 #
 # 2026-09-09 実測: gocryptfs デーモンがデッドロックすると umount(2) は D state
 # (uninterruptible) のまま無期限に戻らない。`timeout` は D state の子プロセスを
@@ -80,7 +98,7 @@ count_gocryptfs_mounts() {
 # 要求へ ECONNABORTED を返し、カーネルが強制アンマウントするため、umount(2) の
 # 完了を待つ必要はない。
 evict_one() {
-    local mp="$1" pid="$2" wait_deciseconds="${CRYPT_EVICT_WAIT_DECISECONDS:-20}"
+    local mp="$1" pid="$2" start="$3" wait_deciseconds="${CRYPT_EVICT_WAIT_DECISECONDS:-20}"
     local u_pid waited=0 status
 
     umount "$mp" >/dev/null 2>&1 &
@@ -100,7 +118,12 @@ evict_one() {
     done
 
     log_ceiling_event "unresponsive gocryptfs pid=$pid mp=$mp: umount did not return within $((wait_deciseconds / 10))s, killing daemon instead of waiting"
-    kill -9 "$pid" 2>/dev/null || true
+    # 2 秒の間に pid が別のプロセスへ使い回されていないか、開始時刻で照らしてから止める
+    if [ "$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')" = "$start" ]; then
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    # デーモンが消えた FUSE のマウントは、マウントポイントとして残る。待たずに外しておく
+    umount -l "$mp" >/dev/null 2>&1 || true
     return 0
 }
 
@@ -124,7 +147,7 @@ evict_oldest_mounts() {
             log_ceiling_event "not evicting: the oldest mount $mp is ${age}s old, younger than ${EVICT_MIN_AGE}s"
             break
         fi
-        if evict_one "$mp" "$pid"; then
+        if evict_one "$mp" "$pid" "$start"; then
             evicted=$((evicted + 1))
             log_ceiling_event "evicted $mp to admit $MOUNTPOINT"
         fi
@@ -142,6 +165,16 @@ evict_oldest_mounts() {
 
     echo "$evicted"
 }
+
+# 数えてから gocryptfs がマウントを終えるまでを、ほかの helper と順番にする。並んで呼ばれると
+# （走査は並んでアクセスする）、どれも上限の手前で数えて全部通り、上限を超えるため。
+exec 9>/run/crypt-mount-ceiling.lock
+if ! flock -w 30 9; then
+    MESSAGE="refused $MOUNTPOINT: another mount held the lock for 30s"
+    echo "Error: $MESSAGE" >&2
+    log_ceiling_event "$MESSAGE"
+    exit 1
+fi
 
 CURRENT_MOUNTS="$(count_gocryptfs_mounts)"
 if [ "${CURRENT_MOUNTS:-0}" -ge "$CEILING" ]; then
@@ -209,8 +242,13 @@ if [[ "$MOUNTPOINT" == *".plain" ]]; then
         fi
     done
     
-    exec /usr/bin/gocryptfs "${FINAL_ARGS[@]}" <<< "$KEY"
+    # gocryptfs は、マウントを終えてから前面のプロセスが戻る（後ろに残るデーモンには lock を渡さない）
+    status=0
+    /usr/bin/gocryptfs "${FINAL_ARGS[@]}" <<< "$KEY" 9>&- || status=$?
+    exit "$status"
 else
-    exec /usr/bin/gocryptfs "${args[@]}"
+    status=0
+    /usr/bin/gocryptfs "${args[@]}" 9>&- || status=$?
+    exit "$status"
 fi
 

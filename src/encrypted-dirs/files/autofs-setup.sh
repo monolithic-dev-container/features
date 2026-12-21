@@ -18,6 +18,13 @@ DIRECT_MAP_FILE="/etc/auto.crypt-direct"
 # (the Feature's excludePaths option; can be changed without a rebuild).
 EXCLUDE_FILE="${CRYPT_AUTOFS_EXCLUDE_FILE:-/etc/crypt-autofs-exclude}"
 
+# Without the workspace there is nothing to map. Keep the map in place and say so,
+# rather than replacing it with an empty one.
+if [ ! -d "${WORKSPACE_DIR}" ]; then
+  echo "ERROR: the workspace ${WORKSPACE_DIR} is not a directory; the map in ${DIRECT_MAP_FILE} is left as it is" >&2
+  exit 1
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
@@ -57,11 +64,19 @@ fi
 
 if [ -r "${EXCLUDE_FILE}" ]; then
   while IFS= read -r rel || [ -n "${rel}" ]; do
-    rel="${rel#/}"
-    rel="${rel%/}"
-    [ -z "${rel}" ] && continue
+    # Read the path the way people write it: spaces around, ./ in front, // inside,
+    # / at either end. find -path compares the whole path as find prints it, so any
+    # of these would otherwise match nothing and leave the path in, without a word.
+    rel="$(printf '%s' "${rel}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     case "${rel}" in
-      \#*) continue ;;
+      ''|\#*) continue ;;
+    esac
+    rel="$(printf '%s' "${rel}" | sed -e 's#//*#/#g' -e 's#^/##' -e 's#/$##' -e 's#^\(\./\)*##' -e 's#/\./#/#g' -e 's#/\.$##')"
+    case "${rel}" in
+      ''|.)
+        echo "WARNING: ignoring the excluded path . (it is the whole repository; to map nothing, remove the .encrypted directories)" >&2
+        continue
+        ;;
       ..|../*|*/..|*/../*)
         echo "WARNING: ignoring the excluded path ${rel} (it leaves the repository)" >&2
         continue
@@ -91,8 +106,10 @@ if [ -s "${work}/find.err" ]; then
     echo "WARNING: skipped while looking for .encrypted directories: ${err}" >&2
   done < "${work}/find.err"
 fi
-if [ "${find_status}" -ne 0 ] && [ ! -s "${work}/find.err" ]; then
-  echo "ERROR: find exited ${find_status} without saying why" >&2
+# find found nothing and failed: it could not walk the workspace itself (it is a dead
+# mount, or it went away). Keep the map in place rather than empty it.
+if [ "${find_status}" -ne 0 ] && [ ! -s "${work}/found" ]; then
+  echo "ERROR: find exited ${find_status} and found nothing in ${WORKSPACE_DIR}; the map in ${DIRECT_MAP_FILE} is left as it is" >&2
   exit 1
 fi
 
@@ -115,5 +132,11 @@ done < <(sort -z "${work}/found")
 # Replace the map in one step, so automount never reads half of it.
 install -m 644 "${work}/map" "${DIRECT_MAP_FILE}.new"
 mv -f "${DIRECT_MAP_FILE}.new" "${DIRECT_MAP_FILE}"
+
+# A running automount reads the map again only on SIGHUP (automount(8)). At the start
+# of the container it is not running yet and reads the map when it starts.
+if pkill -HUP -x automount 2>/dev/null; then
+  echo "Told the running automount to read the map again."
+fi
 
 echo "Autofs map generation complete ($(grep -c . "${DIRECT_MAP_FILE}" || true) entries)."

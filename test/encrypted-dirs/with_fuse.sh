@@ -129,6 +129,16 @@ mkdir -p .worktrees/wt/copy.encrypted vendored/v.encrypted other/copy/c.encrypte
     # When find cannot walk the repository at all, the map in place is kept: the
     # workspace is missing, or the workspace itself is unreadable (here a .plain whose
     # gocryptfs daemon was killed is used as the workspace).
+    # Through autofs: when automount runs in this container, the setup tells it to read
+    # the map again, and opening a .plain mounts it.
+    if pgrep -x automount >/dev/null 2>&1; then
+        out="$(as_mdc "ls '$dir/notes.plain'" 2>&1 || true)"
+        echo "$out"
+        check "opening a .plain mounts it through autofs" bash -c "grep -q ' $dir/notes.plain .* - fuse\.gocryptfs ' /proc/self/mountinfo && grep -qx a.txt <<< '$out'"
+    else
+        echo "automount does not run in this test container; the mount through autofs is not tried here"
+    fi
+
     as_root cp /etc/auto.crypt-direct /tmp/map.saved
     if as_root env UNAME=mdc MDC_REPO_ROOT=crypt-test/no-such-dir bash /etc/s6-overlay/scripts/autofs-setup.sh > /tmp/autofs-setup.log 2>&1; then rc=0; else rc=$?; fi
     cat /tmp/autofs-setup.log

@@ -87,6 +87,22 @@ code-server runs as `$UNAME` in `/home/$UNAME/$MDC_REPO_ROOT` with `--auth passw
 | --- | --- |
 | `MDC_CODE_SERVER_PORT` | Port code-server listens on, read each time it starts (1 to 65535; otherwise it does not start). Overrides the `port` option. code-server also sees it as `CODE_SERVER_PORT`. |
 
+## encrypted-dirs
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `autofsTimeout` | `300` | Seconds autofs keeps an unused `.plain` mounted. |
+| `mountCeiling` | `100` | Most gocryptfs mounts at once through autofs. In `/etc/crypt-mount-ceiling`, which can be changed without a rebuild. |
+| `evictMinAgeSeconds` | `60` | At the ceiling, the oldest mount is unmounted to admit a new one only if it is at least this old; otherwise the new mount is refused. `0` always evicts (the behaviour of 1.0.0). In `/etc/crypt-mount-evict-min-age`. |
+| `excludePaths` | (empty) | Comma-separated paths, relative to the repository root, whose `.encrypted` directories are not mapped. In `/etc/crypt-autofs-exclude`, one per line; after changing it, run `/etc/s6-overlay/scripts/autofs-setup.sh` as root (it tells the running automount to read the map again). |
+| `reaperIntervalSeconds` | `300` | How often the reaper unmounts `.plain` mounts that nothing uses. |
+
+**Changed in 1.1.0:** at the ceiling, while every mount is younger than `evictMinAgeSeconds` (60 seconds by default), a new mount is refused instead of evicting the oldest. Right after a tool walked every `.plain` (an editor's file search, `rg --no-ignore`), a `.plain` you open can look empty for up to that long. Each refusal is logged to `/var/log/crypt-mount-ceiling.log` (kept to about 1 MiB, one older copy). Set `evictMinAgeSeconds` to `0` for the 1.0.0 behaviour. A repository that refers to `encrypted-dirs:1` without a lock file gets 1.1.0 at its next build. Git worktrees inside the repository are no longer mapped.
+
+| Variable on the container | Effect |
+| --- | --- |
+| `CRYPT_MOUNT_CEILING`, `CRYPT_EVICT_MIN_AGE_SECONDS` | Override the files above for the mount helper. A value that is not a whole number is logged and the file (or the default) is used. |
+
 ## Development
 
 - `src/<id>/` holds `devcontainer-feature.json` and `install.sh`; `test/<id>/` holds `test.sh` (default options) and `scenarios.json` with one script per scenario.
