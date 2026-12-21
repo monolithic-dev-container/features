@@ -59,6 +59,8 @@ unmount_all() {
     done < <(awk '/ - fuse\.gocryptfs / {print $5}' /proc/self/mountinfo)
 }
 
+trap unmount_all EXIT
+
 # At the ceiling (7), mounts younger than evictMinAgeSeconds (45) are kept: the 8th mount
 # is refused and logged, so a walk over every .plain stops instead of evicting and mounting
 # for as long as it runs. With 0, the oldest mount is evicted as before.
@@ -75,6 +77,21 @@ echo 0 | as_root tee /etc/crypt-mount-evict-min-age >/dev/null
 helper_mount n8 > /tmp/n8.log 2>&1 || cat /tmp/n8.log
 check "with evictMinAgeSeconds 0, the oldest is evicted to admit the new one" bash -c "mountpoint -q '$dir/n8.plain' && grep -q 'evicted $dir/n1.plain to admit $dir/n8.plain' /var/log/crypt-mount-ceiling.log && [ \"\$(grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo)\" = 7 ]"
 echo 45 | as_root tee /etc/crypt-mount-evict-min-age >/dev/null
+
+# A value that is not a number in the environment does not switch the guard off: the
+# helper warns and uses the file's value (45), so young mounts are still kept.
+as_root rm -f /var/log/crypt-mount-ceiling.log
+as_root env CRYPT_EVICT_MIN_AGE_SECONDS=60s /sbin/mount.gocryptfs "$dir/n1.encrypted" "$dir/n1.plain" -o allow_other > /tmp/n1.log 2>&1 || true
+cat /tmp/n1.log
+check "a non-numeric CRYPT_EVICT_MIN_AGE_SECONDS is reported and does not evict" bash -c "! grep -q 'evicted .* to admit' /var/log/crypt-mount-ceiling.log && grep -q 'CRYPT_EVICT_MIN_AGE_SECONDS is not a number' /var/log/crypt-mount-ceiling.log && ! mountpoint -q '$dir/n1.plain'"
+as_root env CRYPT_MOUNT_CEILING=abc /sbin/mount.gocryptfs "$dir/n1.encrypted" "$dir/n1.plain" -o allow_other > /tmp/n1.log 2>&1 || true
+check "a non-numeric CRYPT_MOUNT_CEILING keeps the ceiling" bash -c "grep -q 'CRYPT_MOUNT_CEILING is not a number' /var/log/crypt-mount-ceiling.log && ! mountpoint -q '$dir/n1.plain' && [ \"\$(grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo)\" = 7 ]"
+
+# Past the age, only the oldest mount is evicted, one for each new mount.
+sleep 4
+as_root rm -f /var/log/crypt-mount-ceiling.log
+as_root env CRYPT_EVICT_MIN_AGE_SECONDS=3 /sbin/mount.gocryptfs "$dir/n1.encrypted" "$dir/n1.plain" -o allow_other > /tmp/n1.log 2>&1 || cat /tmp/n1.log
+check "a mount older than the age is evicted, and only one" bash -c "mountpoint -q '$dir/n1.plain' && grep -q 'evicted $dir/n2.plain to admit $dir/n1.plain' /var/log/crypt-mount-ceiling.log && [ \"\$(grep -c 'evicted .* to admit' /var/log/crypt-mount-ceiling.log)\" = 1 ] && [ \"\$(grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo)\" = 7 ]"
 unmount_all
 
 # The direct map: one line for each .encrypted directory, when the kernel has autofs.
@@ -98,6 +115,27 @@ mkdir -p .worktrees/wt/copy.encrypted vendored/v.encrypted other/copy/c.encrypte
     check "direct map lists a directory outside the excluded paths" grep -q "^\"$dir/other/kept.plain\"" /etc/auto.crypt-direct
     check "direct map leaves out the git worktree" bash -c "! grep -q '/.worktrees/' /etc/auto.crypt-direct"
     check "direct map leaves out the excluded paths" bash -c "! grep -q -e '/vendored/' -e '/other/copy/' /etc/auto.crypt-direct"
+
+    # The excluded paths are read the way people write them: ./x, x//y/, spaces around,
+    # several leading slashes. "." would mean the whole repository, so it is refused.
+    as_root cp /etc/crypt-autofs-exclude /tmp/exclude.saved
+    printf '%s\n' './vendored' '  other//copy/  ' '//.worktrees' '.' | as_root tee /etc/crypt-autofs-exclude >/dev/null
+    if as_root env UNAME=mdc MDC_REPO_ROOT=crypt-test bash /etc/s6-overlay/scripts/autofs-setup.sh > /tmp/autofs-setup.log 2>&1; then rc=0; else rc=$?; fi
+    cat /tmp/autofs-setup.log
+    check "excluded paths written as ./x, x//y/ with spaces and //x are left out" bash -c "[ $rc = 0 ] && ! grep -q -e '/vendored/' -e '/other/copy/' -e '/.worktrees/' /etc/auto.crypt-direct && grep -q '/other/kept.plain' /etc/auto.crypt-direct"
+    check "an excluded path of . is refused with a warning" grep -q 'ignoring the excluded path . ' /tmp/autofs-setup.log
+    as_root cp /tmp/exclude.saved /etc/crypt-autofs-exclude
+
+    # When find cannot walk the repository at all, the map in place is kept: the
+    # workspace is missing, or the workspace itself is unreadable (here a .plain whose
+    # gocryptfs daemon was killed is used as the workspace).
+    as_root cp /etc/auto.crypt-direct /tmp/map.saved
+    if as_root env UNAME=mdc MDC_REPO_ROOT=crypt-test/no-such-dir bash /etc/s6-overlay/scripts/autofs-setup.sh > /tmp/autofs-setup.log 2>&1; then rc=0; else rc=$?; fi
+    cat /tmp/autofs-setup.log
+    check "a missing workspace keeps the map in place and fails" bash -c "[ $rc != 0 ] && cmp -s /tmp/map.saved /etc/auto.crypt-direct"
+    if as_root env UNAME=mdc MDC_REPO_ROOT=crypt-test/n2.plain bash /etc/s6-overlay/scripts/autofs-setup.sh > /tmp/autofs-setup.log 2>&1; then rc=0; else rc=$?; fi
+    cat /tmp/autofs-setup.log
+    check "an unreadable workspace keeps the map in place and fails" bash -c "[ $rc != 0 ] && cmp -s /tmp/map.saved /etc/auto.crypt-direct"
     unmount_all
 else
     as_root env UNAME=mdc MDC_REPO_ROOT=crypt-test bash /etc/s6-overlay/scripts/autofs-setup.sh > /tmp/autofs-setup.log 2>&1 || true
