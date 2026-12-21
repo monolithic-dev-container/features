@@ -92,6 +92,27 @@ sleep 4
 as_root rm -f /var/log/crypt-mount-ceiling.log
 as_root env CRYPT_EVICT_MIN_AGE_SECONDS=3 /sbin/mount.gocryptfs "$dir/n1.encrypted" "$dir/n1.plain" -o allow_other > /tmp/n1.log 2>&1 || cat /tmp/n1.log
 check "a mount older than the age is evicted, and only one" bash -c "mountpoint -q '$dir/n1.plain' && grep -q 'evicted $dir/n2.plain to admit $dir/n1.plain' /var/log/crypt-mount-ceiling.log && [ \"\$(grep -c 'evicted .* to admit' /var/log/crypt-mount-ceiling.log)\" = 1 ] && [ \"\$(grep -c ' - fuse\.gocryptfs ' /proc/self/mountinfo)\" = 7 ]"
+
+# An umount that hangs (the D state that evict_one is written for) must not keep the lock
+# that serializes mounts: the next mount goes through at once. A stand-in umount that sleeps
+# plays the hung one; a lazy unmount (-l) goes to the real umount.
+real_umount="$(command -v umount)"
+stub="$(mktemp -d)"
+printf '#!/bin/sh\ncase " $* " in *" -l "*) exec %s "$@" ;; esac\nexec sleep 120\n' "$real_umount" > "$stub/umount"
+chmod 755 "$stub/umount"
+free_one() { for i in 1 2 3 4 5 6 7 8; do mountpoint -q "$dir/n$i.plain" || { echo "n$i"; return; }; done; }
+as_root rm -f /var/log/crypt-mount-ceiling.log
+a="$(free_one)"
+as_root env PATH="$stub:$PATH" CRYPT_EVICT_MIN_AGE_SECONDS=0 CRYPT_EVICT_WAIT_DECISECONDS=10 /sbin/mount.gocryptfs "$dir/$a.encrypted" "$dir/$a.plain" -o allow_other > /tmp/hang.log 2>&1 || cat /tmp/hang.log
+b="$(free_one)"
+t0=$(date +%s)
+as_root env CRYPT_EVICT_MIN_AGE_SECONDS=0 timeout 25 /sbin/mount.gocryptfs "$dir/$b.encrypted" "$dir/$b.plain" -o allow_other > /tmp/after-hang.log 2>&1 || cat /tmp/after-hang.log
+t1=$(date +%s)
+cat /var/log/crypt-mount-ceiling.log
+check "a hung umount does not keep the lock: the next mount goes through at once" bash -c "mountpoint -q '$dir/$b.plain' && [ $((t1 - t0)) -lt 10 ] && ! grep -q 'held the lock' /var/log/crypt-mount-ceiling.log"
+as_root pkill -f 'sleep 120' || true
+rm -rf "$stub"
+check "the lock file is readable and writable by root only" bash -c "[ \"\$(stat -c %a /run/crypt-mount-ceiling.lock)\" = 600 ]"
 unmount_all
 
 # The direct map: one line for each .encrypted directory, when the kernel has autofs.
