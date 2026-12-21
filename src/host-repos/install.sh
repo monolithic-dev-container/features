@@ -3,7 +3,9 @@
 # the Monolithic Dev Container base image reads for s6 services (contract 1, see
 # /etc/mdc/contract):
 #   /etc/s6-overlay/s6-rc.d/host-repos/   and   user/contents.d/host-repos
-# It runs once at start, after the base image's docker-entrypoint oneshot.
+# It runs once at start, after the base image's docker-entrypoint oneshot. It also
+# installs /usr/local/bin/mdc-refresh-repos, which rebuilds ~/repos (run at start, and
+# by hand after cloning into a shared root).
 # Runs as root during the image build. Options arrive as environment variables.
 set -euo pipefail
 
@@ -34,7 +36,12 @@ for v in "${MOUNTS_FILE}" "${REFRESH_SCRIPT}"; do
 done
 command -v jq >/dev/null || fail "jq is missing from the base image"
 
+FILES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/files"
 mkdir -p "${FEATURE_DIR}"
+install -m 755 "${FILES}/mdc-refresh-repos" /usr/local/bin/mdc-refresh-repos
+# Where mdc-refresh-repos finds the mounts file when run by hand (relative to the repository).
+printf '%s\n' "${MOUNTS_FILE}" > "${FEATURE_DIR}/mounts-file"
+
 cat > "${FEATURE_DIR}/wire.sh" <<'WIRE_EOF'
 #!/command/with-contenv bash
 # Written by the host-repos Feature (ghcr.io/monolithic-dev-container/features/host-repos).
@@ -43,12 +50,16 @@ cat > "${FEATURE_DIR}/wire.sh" <<'WIRE_EOF'
 # The host bind-mounts shared repositories at their own absolute paths and writes
 # the mounts file (JSON) before the container starts:
 #   { "masked": [ { "path": "<dependency directory masked by a named volume>" } ],
-#     "roots":  [ { "path": "<mounted root>", "home_link": "<alias to create, or null>" } ] }
+#     "roots":  [ { "name": "<name>", "kind": "repo" | "workspace", "path": "<mounted root>",
+#                   "home_link": "<alias to create, or null>", "link": true | false } ],
+#     "link_root": "<optional; default ~/repos>" }
+# (see /usr/local/bin/mdc-refresh-repos for what kind, name and link mean)
 # This script
 #   1. gives the masked directories (named volumes, created empty and owned by root)
 #      to the user, but only when they really are mount points
 #   2. creates each home_link as a link to its root, when nothing is there yet
-#   3. runs the repository's refresh script, which rebuilds ~/repos
+#   3. rebuilds ~/repos as links to the repositories in the roots, with
+#      mdc-refresh-repos, or with the repository's own refresh script when it has one
 # Nothing here stops the container from starting.
 set -uo pipefail
 
@@ -107,12 +118,15 @@ while IFS=$'\t' read -r alias_path root_path; do
   echo "host-repos: ${alias_path} -> ${root_path}"
 done < <(jq -r '.roots[]? | select(.home_link != null and .home_link != "") | [.home_link, .path] | @tsv' "${mounts_json}")
 
-if [ ! -f "${refresh}" ]; then
-  echo "host-repos: ${refresh} not found; ~/repos left as it is"
-elif UNAME="${UNAME}" GNAME="${GNAME}" MDC_REPOS_MOUNTS_JSON="${mounts_json}" bash "${refresh}"; then
+if [ -f "${refresh}" ]; then
+  refresh_cmd=(bash "${refresh}")
+else
+  refresh_cmd=(/usr/local/bin/mdc-refresh-repos)
+fi
+if UNAME="${UNAME}" GNAME="${GNAME}" MDC_REPOS_MOUNTS_JSON="${mounts_json}" "${refresh_cmd[@]}"; then
   echo "host-repos: shared repository mounts wired"
 else
-  echo "host-repos: ${refresh} failed; the shared roots are still reachable at their own paths"
+  echo "host-repos: rebuilding ~/repos failed; the shared roots are still reachable at their own paths"
 fi
 exit 0
 WIRE_EOF

@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# mdc-refresh-repos: rebuilds ~/repos, the view of every repository shared from the
+# host, as a set of symlinks. Installed by the host-repos Feature.
+#
+# ~/repos holds only links. The repositories themselves live on the host, in the roots
+# that the host bind-mounts at their own absolute paths and lists in the mounts file:
+#   { "link_root": "<optional; default ~/repos>",
+#     "roots": [ { "name": "<name>", "kind": "repo" | "workspace", "path": "<root>",
+#                  "link": true | false, ... } ] }
+#   repo       the root is one repository: ~/repos/<name> -> <root>
+#   workspace  each directory under the root is a repository: ~/repos/<dir> -> <root>/<dir>
+#   link false the root is shared but gets no link in ~/repos
+# A root without kind is a repo, and a root without name takes the last part of its path.
+#
+# When to run it:
+#   - at every start, from the Feature's s6 oneshot (as root, with UNAME and GNAME)
+#   - by hand inside the container, after cloning into a shared root on the host, so the
+#     new repository appears in ~/repos without restarting the container
+#
+# Running it twice gives the same result. It adds missing links, keeps links that are
+# right, removes only links whose target was inside a shared root and is gone, and
+# never deletes anything that is not a link.
+set -euo pipefail
+
+say()  { echo "host-repos: $*"; }
+die()  { echo "host-repos: ERROR: $*" >&2; exit 1; }
+
+command -v jq >/dev/null 2>&1 || die "jq is missing"
+
+owner=""
+if [ "$(id -u)" -eq 0 ]; then
+  [ -n "${UNAME:-}" ] && [ -n "${GNAME:-}" ] || die "as root, UNAME and GNAME are needed"
+  owner="${UNAME}:${GNAME}"
+  home_dir="/home/${UNAME}"
+else
+  home_dir="${HOME}"
+fi
+
+mounts_json="${MDC_REPOS_MOUNTS_JSON:-}"
+if [ -z "${mounts_json}" ] && [ -r /usr/local/share/mdc-features/host-repos/mounts-file ]; then
+  mounts_json="$(cat /usr/local/share/mdc-features/host-repos/mounts-file)"
+  case "${mounts_json}" in
+    /*) ;;
+    *) mounts_json="${home_dir}/${MDC_REPO_ROOT:?MDC_REPO_ROOT is needed to find the mounts file}/${mounts_json}" ;;
+  esac
+fi
+[ -n "${mounts_json}" ] || die "no mounts file given (MDC_REPOS_MOUNTS_JSON)"
+[ -f "${mounts_json}" ] || die "${mounts_json} not found. The host writes it before the container starts."
+
+is_mountpoint() {
+  awk -v target="$1" '$5 == target { found = 1 } END { exit found ? 0 : 1 }' /proc/self/mountinfo
+}
+
+link_root="$(jq -r '.link_root // empty' "${mounts_json}")"
+link_root="${link_root:-${home_dir}/repos}"
+
+# ~/repos must be the container's own directory. If it were a shared root (a bind mount,
+# or a link to one), the links written here would land in the host's home.
+[ ! -L "${link_root}" ] || die "${link_root} is a symlink, so it overlaps a shared root. Fix the mounts file on the host."
+! is_mountpoint "${link_root}" || die "${link_root} is a mount point. It holds only links and cannot be a shared root."
+mkdir -p "${link_root}"
+[ -z "${owner}" ] || chown "${owner}" "${link_root}"
+
+roots_file="$(mktemp)"
+trap 'rm -f "${roots_file}"' EXIT
+jq -r '.roots[]?.path' "${mounts_json}" > "${roots_file}"
+
+inside_a_root() {
+  awk -v t="$1" 'index(t, $0 "/") == 1 || t == $0 { found = 1 } END { exit found ? 0 : 1 }' "${roots_file}"
+}
+
+# 1. Clean up: links whose target is gone, when the target was inside a shared root.
+for entry in "${link_root}"/* "${link_root}"/.[!.]*; do
+  [ -e "${entry}" ] || [ -L "${entry}" ] || continue
+  if [ ! -L "${entry}" ]; then
+    if [ -d "${entry}" ] && is_mountpoint "${entry}"; then
+      say "warning: ${entry} is a bind mount inside ${link_root}; move it to a shared root"
+    else
+      say "warning: ${entry} is not shared with the host (it exists only in this container and is lost when the container is rebuilt); move it to a shared root"
+    fi
+    continue
+  fi
+  [ -e "${entry}" ] && continue
+  target="$(readlink "${entry}")"
+  if inside_a_root "${target}"; then
+    rm -f "${entry}"
+    say "removed ${entry} (its target ${target} is gone)"
+  else
+    say "kept ${entry}: its target ${target} is gone, but it is outside the shared roots"
+  fi
+done
+
+# 2. Link every repository of every root.
+link() {
+  local name="$1" target="$2" path="${link_root}/$1"
+  if [ -L "${path}" ]; then
+    local current
+    current="$(readlink "${path}")"
+    [ "${current}" = "${target}" ] && return 0
+    say "warning: ${path} pointed to ${current}; now ${target} (the same name is in more than one root)"
+  elif [ -e "${path}" ]; then
+    say "warning: skipped ${path}: something that is not a link is already there"
+    return 0
+  fi
+  ln -sfn "${target}" "${path}"
+  [ -z "${owner}" ] || chown -h "${owner}" "${path}"
+  say "${path} -> ${target}"
+}
+
+count=0
+while IFS=$'\t' read -r kind name path; do
+  [ -n "${path}" ] || continue
+  if [ ! -d "${path}" ]; then
+    say "warning: shared root not mounted: ${path}"
+    continue
+  fi
+  if [ "${kind}" = workspace ]; then
+    for child in "${path}"/*; do
+      [ -d "${child}" ] || continue
+      link "$(basename "${child}")" "${child}"
+      count=$((count + 1))
+    done
+  else
+    link "${name:-$(basename "${path}")}" "${path}"
+    count=$((count + 1))
+  fi
+done < <(jq -r '.roots[]? | select(.link != false) | [(.kind // "repo"), (.name // ""), .path] | @tsv' "${mounts_json}")
+
+say "${link_root}: ${count} repositories linked"

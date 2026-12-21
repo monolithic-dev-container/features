@@ -1,8 +1,8 @@
 {
     "id": "host-repos",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "name": "Repositories shared from the host",
-    "description": "When the container starts, wires repositories that the host bind-mounts at their own absolute paths: fixes the owner of the named volumes that mask their dependency directories, adds home-directory aliases, and rebuilds the ~/repos view of links. It reads a JSON file that the host writes before the container starts.",
+    "description": "When the container starts, wires repositories that the host bind-mounts at their own absolute paths: fixes the owner of the named volumes that mask their dependency directories, adds home-directory aliases, and rebuilds ~/repos as links to every shared repository. It reads a JSON file that the host writes before the container starts. mdc-refresh-repos rebuilds ~/repos by hand.",
     "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/host-repos",
     "licenseURL": "https://github.com/monolithic-dev-container/features/blob/main/LICENSE",
     "keywords": [
@@ -20,7 +20,7 @@
         "refreshScript": {
             "type": "string",
             "default": ".devcontainer/build/refresh-repos-links.sh",
-            "description": "Optional script of the repository (relative, or absolute) that rebuilds ~/repos. It runs as root with UNAME, GNAME and MDC_REPOS_MOUNTS_JSON set. Missing: ~/repos is left as it is."
+            "description": "Optional script of the repository (relative, or absolute) that rebuilds ~/repos in place of the built-in mdc-refresh-repos. It runs as root with UNAME, GNAME and MDC_REPOS_MOUNTS_JSON set. Missing: mdc-refresh-repos runs."
         }
     }
 }
