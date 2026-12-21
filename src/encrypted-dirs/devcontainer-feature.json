@@ -1,6 +1,6 @@
 {
     "id": "encrypted-dirs",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "name": "Encrypted directories (gocryptfs, age, autofs)",
     "description": "Keeps directories of a repository encrypted with gocryptfs, with the master key wrapped by age for the users' SSH keys. Inside the container, opening <name>.plain mounts <name>.encrypted through autofs; crypt-* commands do it by hand. Needs /dev/fuse and SYS_ADMIN in the container.",
     "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/encrypted-dirs",
@@ -21,7 +21,17 @@
         "mountCeiling": {
             "type": "string",
             "default": "100",
-            "description": "Most gocryptfs mounts at once through autofs. At the ceiling the oldest unused mount is unmounted first. Written to /etc/crypt-mount-ceiling, which can be changed without a rebuild."
+            "description": "Most gocryptfs mounts at once through autofs. At the ceiling the oldest mount is unmounted first (see evictMinAgeSeconds). Written to /etc/crypt-mount-ceiling, which can be changed without a rebuild."
+        },
+        "evictMinAgeSeconds": {
+            "type": "string",
+            "default": "60",
+            "description": "At the mount ceiling, the oldest mount is unmounted to admit a new one only if it is at least this many seconds old; otherwise the new mount is refused and logged to /var/log/crypt-mount-ceiling.log. Stops a walk over every .plain (an editor's file search, rg --no-ignore) from unmounting and mounting for as long as it runs. 0 always evicts. Written to /etc/crypt-mount-evict-min-age, which can be changed without a rebuild."
+        },
+        "excludePaths": {
+            "type": "string",
+            "default": "",
+            "description": "Comma-separated paths, relative to the repository root, whose .encrypted directories autofs does not map (copies of the repository, vendored trees). Git worktrees inside the repository are always left out. Written to /etc/crypt-autofs-exclude, one per line, which can be changed without a rebuild (then run /etc/s6-overlay/scripts/autofs-setup.sh)."
         },
         "reaperIntervalSeconds": {
             "type": "string",

@@ -37,6 +37,20 @@ if [ -z "$CEILING" ] && [ -r /etc/crypt-mount-ceiling ]; then
 fi
 CEILING="${CEILING:-100}"
 
+# 上限で外してよいのは、開始から EVICT_MIN_AGE 秒以上たったマウントだけ（既定 60 秒、0 なら常に外す）。
+#
+# 外すだけだと、登録数が上限を超えるリポジトリ全体を走査するツール（エディタのファイル検索や
+# 拡張機能が流す rg --files --no-ignore、find）は、上限の中で回り続ける。上限を超えた 1 歩ごとに
+# 1 件外して gocryptfs を 1 つ起動し、age でマスターキーを開くので、約 2,200 件の走査では 14 分
+# 以上 CPU を使い続けた。走査が開いたマウントはどれも数秒以内に開いたばかりなので、若いマウント
+# しかないときは外さずに拒否する。走査は上限で止まって短く終わり、拒否は下のログに残る。人が後で
+# 開く 1 件は、走査のマウントがこの秒数を過ぎていれば、今まで通り最も古いものを外して通る。
+EVICT_MIN_AGE="${CRYPT_EVICT_MIN_AGE_SECONDS:-}"
+if [ -z "$EVICT_MIN_AGE" ] && [ -r /etc/crypt-mount-evict-min-age ]; then
+    EVICT_MIN_AGE="$(tr -cd '0-9' < /etc/crypt-mount-evict-min-age)"
+fi
+EVICT_MIN_AGE="${EVICT_MIN_AGE:-60}"
+
 log_ceiling_event() {
     printf '%s crypt-mount-ceiling %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" \
         >> /var/log/crypt-mount-ceiling.log 2>/dev/null || true
@@ -90,8 +104,13 @@ evict_one() {
     return 0
 }
 
+# 起動してからの秒数。starttime は起動からのクロック tick、/proc/uptime は起動からの秒。
+age_seconds_of_start() {
+    awk -v start="$1" -v hz="$(getconf CLK_TCK)" '{ printf "%d\n", $1 - start / hz }' /proc/uptime
+}
+
 evict_oldest_mounts() {
-    local needed="$1" evicted=0 pid line start mp
+    local needed="$1" evicted=0 pid line start mp age
 
     # gocryptfs のプロセス開始時刻（/proc/<pid>/stat の 22 番目 starttime）が古い順に
     # 並べる。comm が括弧と空白を含みうるので、閉じ括弧までを落としてから数える。
@@ -99,6 +118,12 @@ evict_oldest_mounts() {
         [ "$evicted" -ge "$needed" ] && break
         [ -z "$mp" ] && continue
         [ "$mp" = "$MOUNTPOINT" ] && continue
+        # 古い順なので、これが若ければ残りも全部若い
+        age="$(age_seconds_of_start "$start")"
+        if [ "$age" -lt "$EVICT_MIN_AGE" ]; then
+            log_ceiling_event "not evicting: the oldest mount $mp is ${age}s old, younger than ${EVICT_MIN_AGE}s"
+            break
+        fi
         if evict_one "$mp" "$pid"; then
             evicted=$((evicted + 1))
             log_ceiling_event "evicted $mp to admit $MOUNTPOINT"
@@ -125,12 +150,12 @@ if [ "${CURRENT_MOUNTS:-0}" -ge "$CEILING" ]; then
 fi
 
 if [ "${CURRENT_MOUNTS:-0}" -ge "$CEILING" ]; then
-    # 全マウントが使用中で 1 件も外せなかった場合だけ拒否する。automount は mount
+    # 1 件も外せなかった場合（全マウントが使用中か、どれも EVICT_MIN_AGE より若い）だけ拒否する。automount は mount
     # helper の stderr を捨てるため、拒否した事実がどこにも残らない。上限に達した
     # .plain は「空のディレクトリ」に見えるだけなので、ファイルへ残す。
-    MESSAGE="refused $MOUNTPOINT: ${CURRENT_MOUNTS} gocryptfs mounts already exist and none could be evicted (ceiling ${CEILING})"
+    MESSAGE="refused $MOUNTPOINT: ${CURRENT_MOUNTS} gocryptfs mounts already exist and none could be evicted (ceiling ${CEILING}, mounts younger than ${EVICT_MIN_AGE}s are kept)"
     echo "Error: $MESSAGE" >&2
-    echo "All existing mounts are busy. Use crypt-with for batch processing, or raise /etc/crypt-mount-ceiling." >&2
+    echo "The existing mounts are busy or were just opened. Try again later, use crypt-with for batch processing, or raise /etc/crypt-mount-ceiling." >&2
     log_ceiling_event "$MESSAGE"
     exit 1
 fi
