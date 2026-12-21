@@ -101,7 +101,9 @@ evict_one() {
     local mp="$1" pid="$2" start="$3" wait_deciseconds="${CRYPT_EVICT_WAIT_DECISECONDS:-20}"
     local u_pid waited=0 status
 
-    umount "$mp" >/dev/null 2>&1 &
+    # ロック（fd 9）を渡さない。この umount が D state で固まると、渡したロックが外れなくなり、
+    # 以後のマウントがすべて止まるため
+    umount "$mp" >/dev/null 2>&1 9>&- &
     u_pid=$!
 
     while [ "$waited" -lt "$wait_deciseconds" ]; do
@@ -173,7 +175,10 @@ evict_oldest_mounts() {
 
 # 数えてから gocryptfs がマウントを終えるまでを、ほかの helper と順番にする。並んで呼ばれると
 # （走査は並んでアクセスする）、どれも上限の手前で数えて全部通り、上限を超えるため。
-exec 9>/run/crypt-mount-ceiling.lock
+# ロックのファイルは root だけが開けるようにする（ほかの利用者が flock して止められないように）
+(umask 077 && : >> /run/crypt-mount-ceiling.lock)
+chmod 600 /run/crypt-mount-ceiling.lock
+exec 9>>/run/crypt-mount-ceiling.lock
 if ! flock -w 30 9; then
     MESSAGE="refused $MOUNTPOINT: another mount held the lock for 30s"
     echo "Error: $MESSAGE" >&2
