@@ -23,6 +23,8 @@ S6_DIR=/etc/s6-overlay/s6-rc.d
 AUTOFS_TIMEOUT="${AUTOFSTIMEOUT:-300}"
 MOUNT_CEILING="${MOUNTCEILING:-100}"
 REAPER_INTERVAL="${REAPERINTERVALSECONDS:-300}"
+EVICT_MIN_AGE="${EVICTMINAGESECONDS:-60}"
+EXCLUDE_PATHS="${EXCLUDEPATHS:-}"
 
 # Versions and the SHA-256 of their release archives, taken from the GitHub
 # releases on 2026-12-20.
@@ -59,6 +61,10 @@ done
 [[ "${AUTOFS_TIMEOUT}" =~ ^[0-9]+$ ]] && [ "${AUTOFS_TIMEOUT}" -ge 1 ] || fail "autofsTimeout must be a positive number of seconds (got: ${AUTOFS_TIMEOUT})"
 [[ "${MOUNT_CEILING}" =~ ^[0-9]+$ ]] && [ "${MOUNT_CEILING}" -ge 1 ] || fail "mountCeiling must be a positive number (got: ${MOUNT_CEILING})"
 [[ "${REAPER_INTERVAL}" =~ ^[0-9]+$ ]] && [ "${REAPER_INTERVAL}" -ge 30 ] || fail "reaperIntervalSeconds must be a number of 30 or more (got: ${REAPER_INTERVAL})"
+[[ "${EVICT_MIN_AGE}" =~ ^[0-9]+$ ]] || fail "evictMinAgeSeconds must be 0 or a positive number of seconds (got: ${EVICT_MIN_AGE})"
+case "${EXCLUDE_PATHS}" in
+    *$'\n'*|*'"'*) fail "excludePaths may not contain a line break or a double quote" ;;
+esac
 
 arch="$(dpkg --print-architecture)"
 case "${arch}" in
@@ -105,6 +111,16 @@ install -m 755 "${FILES}/mount.gocryptfs" /sbin/mount.gocryptfs
 mkdir -p "${FEATURE_DIR}"
 install -m 755 "${FILES}/crypt-mount-reaper.sh" "${FEATURE_DIR}/crypt-mount-reaper.sh"
 echo "${MOUNT_CEILING}" > /etc/crypt-mount-ceiling
+echo "${EVICT_MIN_AGE}" > /etc/crypt-mount-evict-min-age
+# excludePaths: comma separated in the option, one path per line in the file.
+: > /etc/crypt-autofs-exclude
+if [ -n "${EXCLUDE_PATHS}" ]; then
+    IFS=',' read -r -a exclude_list <<< "${EXCLUDE_PATHS}"
+    for p in "${exclude_list[@]}"; do
+        p="$(printf '%s' "${p}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        if [ -n "${p}" ]; then printf '%s\n' "${p}" >> /etc/crypt-autofs-exclude; fi
+    done
+fi
 
 # 6. autofs: the direct map in auto.master (one line, replaced if present).
 touch /etc/auto.master
@@ -140,4 +156,4 @@ stderr_logfile_maxbytes=10MB
 stderr_logfile_backups=3
 CONF_EOF
 
-echo "encrypted-dirs feature: autofs timeout ${AUTOFS_TIMEOUT}s, mount ceiling ${MOUNT_CEILING}, reaper every ${REAPER_INTERVAL}s"
+echo "encrypted-dirs feature: autofs timeout ${AUTOFS_TIMEOUT}s, mount ceiling ${MOUNT_CEILING}, evict mounts ${EVICT_MIN_AGE}s or older, reaper every ${REAPER_INTERVAL}s, excluded paths: ${EXCLUDE_PATHS:-none}"
