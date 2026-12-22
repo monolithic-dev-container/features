@@ -110,6 +110,10 @@ for type in ed25519 ecdsa rsa; do
         ssh-keygen -q -t "${type}" -N '' -C "mdc-sshd" -f "${key}"
         echo "sshd: generated the ${type} host key in ${key_dir}"
     fi
+    # A k8s volume with fsGroup can add group read and write to kept keys (0660), and
+    # sshd refuses a host key that others can read. Put the modes back every start.
+    chmod 600 "${key}"
+    chmod 644 "${key}.pub"
 done
 # Privilege separation directory, on the container's tmpfs /run.
 mkdir -p /run/sshd

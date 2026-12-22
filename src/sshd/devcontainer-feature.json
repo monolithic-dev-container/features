@@ -1,6 +1,6 @@
 {
     "id": "sshd",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "name": "SSH server (supervised)",
     "description": "Installs the OpenSSH server and runs it under the supervisord of the Monolithic Dev Container base image, with key-only login. Unlike a Feature that starts sshd from its entrypoint, it also starts in a Kubernetes Pod, where Feature entrypoints do not run.",
     "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/sshd",
