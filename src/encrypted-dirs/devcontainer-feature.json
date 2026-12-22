@@ -1,6 +1,6 @@
 {
     "id": "encrypted-dirs",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "name": "Encrypted directories (gocryptfs, age, autofs)",
     "description": "Keeps directories of a repository encrypted with gocryptfs, with the master key wrapped by age for the users' SSH keys. Inside the container, opening <name>.plain mounts <name>.encrypted through autofs; crypt-* commands do it by hand. Needs /dev/fuse and SYS_ADMIN in the container.",
     "documentationURL": "https://github.com/monolithic-dev-container/features/tree/main/src/encrypted-dirs",
