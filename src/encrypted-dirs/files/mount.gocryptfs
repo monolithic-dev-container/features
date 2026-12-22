@@ -121,7 +121,7 @@ evict_one() {
 
     log_ceiling_event "unresponsive gocryptfs pid=$pid mp=$mp: umount did not return within $((wait_deciseconds / 10))s, killing daemon instead of waiting"
     # 2 秒の間に pid が別のプロセスへ使い回されていないか、開始時刻で照らしてから止める
-    if [ "$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')" = "$start" ]; then
+    if starttime_of_pid "$pid" && [ "$STARTTIME" = "$start" ]; then
         kill -9 "$pid" 2>/dev/null || true
     fi
     # デーモンが消えた FUSE のマウントは、マウントポイントとして残る。待たずに外しておく
@@ -129,46 +129,127 @@ evict_one() {
     return 0
 }
 
-# 起動してからの秒数。starttime は起動からのクロック tick。/proc/uptime は lxcfs などが
-# コンテナの起動からの秒に差し替えることがあり、引くと負になって常に「若い」と判定されるので
-# 使わない。代わりに、いま起動したプロセス（/proc/self/stat を読む sed 自身）の starttime
-# （同じ時計）との差を取る。
-age_seconds_of_start() {
-    local now
-    now="$(sed 's/^.*) //' /proc/self/stat | awk '{print $20}')"
-    awk -v start="$1" -v now="$now" -v hz="$(getconf CLK_TCK)" 'BEGIN { printf "%d\n", (now - start) / hz }'
+# 上限で拒否が続くと（2026-12 実測: 走査ツールが上限を超えた .plain を 1 秒に数回開く）、
+# この helper は 1 回ごとに走るので、1 回で起こすプロセスの数が拒否の重さそのものになる。
+# 以前は gocryptfs のプロセスごとに sed・awk・tr・grep・tail とサブシェルを起こしていたので、
+# 約 100 マウントで 1 回 770 前後の PID を使い、秒間 2,700 を超える fork でコンテナもホストの VM も
+# 止まった。そこで /proc の読み取りはシェルの組み込みだけで行い、プロセスの数によらず、
+# 1 回の呼び出しが起こすプロセスを数個に保つ。
+
+# /proc/<pid>/stat の starttime（22 番目の欄、起動からのクロック tick）を STARTTIME に入れる。
+# comm が括弧と空白を含みうるので、最後の閉じ括弧までを落としてから数える
+# （残りの 1 番目が 3 番目の欄 state なので、starttime は残りの 20 番目）。
+# 値を echo で返して $(...) で受けるとそのたびに fork するので、変数で返す。
+starttime_of_pid() {
+    local stat fields
+    STARTTIME=""
+    { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+    read -r -a fields <<< "${stat##*) }"
+    STARTTIME="${fields[19]:-}"
+    [[ "$STARTTIME" =~ ^[0-9]+$ ]]
+}
+
+# /proc/<pid>/cmdline（NUL 区切り）の、末尾側の .plain 引数（マウントポイント）を PLAIN に入れる。
+plain_of_pid() {
+    local argv arg
+    PLAIN=""
+    { mapfile -d '' -t argv < "/proc/$1/cmdline"; } 2>/dev/null || return 1
+    for arg in "${argv[@]}"; do
+        [[ "$arg" == *.plain ]] && PLAIN="$arg"
+    done
+    [ -n "$PLAIN" ]
+}
+
+# いまのクロック tick。/proc/uptime は lxcfs などがコンテナの起動からの秒に差し替えることがあり、
+# starttime から引くと負になって常に「若い」と判定されるので使わない。代わりに、いま起動した
+# プロセスの starttime（同じ時計）を読む。$( ... ) の中は新しく起こしたサブシェルなので、そこで
+# 読む /proc/self は、いま起動したばかりのプロセスである（1 回だけ fork する）。
+now_ticks() {
+    NOW_TICKS="$( { read -r stat < /proc/self/stat; read -r -a fields <<< "${stat##*) }"; printf '%s' "${fields[19]:-}"; } )"
+    [[ "$NOW_TICKS" =~ ^[0-9]+$ ]]
+}
+
+CLK_TCK=""
+clock_ticks_per_second() {
+    [ -n "$CLK_TCK" ] || CLK_TCK="$(getconf CLK_TCK)"
+}
+
+# どのマウントも EVICT_MIN_AGE に届いていないと分かったら、最も古いものが届く時刻（tick）を
+# 残す。それより前に上限で呼ばれたら、/proc を読まずに拒否する。それまでに新しくできる
+# マウントは必ずもっと若く、マウントが外れれば数が上限を下回ってここを通らないので、この時刻
+# より前に外せるマウントは現れない（外せるのに拒否することはない）。
+#
+# 時刻は起動からの tick なので、別の起動で書かれたものは使わない（コンテナを作り直さずに
+# ホストを再起動すると /run の中身が残ることがある）。年齢の設定が変わったもの、いまから
+# EVICT_MIN_AGE より先を指すもの（ありえない値）も使わない。
+NEXT_EVICT_FILE=/run/crypt-mount-next-evict
+BOOT_ID=""
+{ read -r BOOT_ID < /proc/sys/kernel/random/boot_id; } 2>/dev/null || BOOT_ID=""
+
+save_next_evict() {
+    [ -n "$BOOT_ID" ] || return 0
+    (umask 077 && printf '%s %s %s\n' "$BOOT_ID" "$EVICT_MIN_AGE" "$1" > "$NEXT_EVICT_FILE") 2>/dev/null || true
+}
+
+# 残した時刻がまだ来ていなければ、残りの秒を WAIT_SECONDS に入れて 0 を返す。
+saved_deadline_ahead() {
+    local boot age deadline
+    WAIT_SECONDS=""
+    [ -n "$BOOT_ID" ] || return 1
+    { read -r boot age deadline < "$NEXT_EVICT_FILE"; } 2>/dev/null || return 1
+    [ "$boot" = "$BOOT_ID" ] && [ "$age" = "$EVICT_MIN_AGE" ] || return 1
+    [[ "$deadline" =~ ^[0-9]+$ ]] || return 1
+    now_ticks || return 1
+    clock_ticks_per_second
+    [ "$NOW_TICKS" -lt "$deadline" ] || return 1
+    [ $((deadline - NOW_TICKS)) -le $((EVICT_MIN_AGE * CLK_TCK)) ] || return 1
+    WAIT_SECONDS=$(( (deadline - NOW_TICKS + CLK_TCK - 1) / CLK_TCK ))
 }
 
 evict_oldest_mounts() {
-    local needed="$1" evicted=0 pid line start mp age
+    local needed="$1" evicted=0 pid i best oldest="" age
+    local -a starts=() pids=() mps=()
 
-    # gocryptfs のプロセス開始時刻（/proc/<pid>/stat の 22 番目 starttime）が古い順に
-    # 並べる。comm が括弧と空白を含みうるので、閉じ括弧までを落としてから数える。
-    while read -r start pid mp; do
-        [ "$evicted" -ge "$needed" ] && break
-        [ -z "$mp" ] && continue
-        [ "$mp" = "$MOUNTPOINT" ] && continue
+    # gocryptfs のプロセスと、その開始時刻・マウントポイントを集める（組み込みだけで読む）
+    for pid in $(pgrep -x gocryptfs 2>/dev/null || true); do
+        starttime_of_pid "$pid" || continue
+        plain_of_pid "$pid" || continue
+        if [ -z "$oldest" ] || [ "$STARTTIME" -lt "$oldest" ]; then
+            oldest="$STARTTIME"
+        fi
+        [ "$PLAIN" = "$MOUNTPOINT" ] && continue
+        starts+=("$STARTTIME")
+        pids+=("$pid")
+        mps+=("$PLAIN")
+    done
+    [ "${#starts[@]}" -gt 0 ] || { echo 0; return; }
+
+    now_ticks || { echo 0; return; }
+    clock_ticks_per_second
+
+    # 古い順に 1 件ずつ選ぶ（外す数はふつう 1 件なので、並べ替えずに最小を探す）
+    while [ "$evicted" -lt "$needed" ]; do
+        best=""
+        for i in "${!starts[@]}"; do
+            if [ -z "$best" ] || [ "${starts[$i]}" -lt "${starts[$best]}" ]; then
+                best="$i"
+            fi
+        done
+        [ -n "$best" ] || break
         # 古い順なので、これが若ければ残りも全部若い
-        age="$(age_seconds_of_start "$start")"
+        age=$(( (NOW_TICKS - starts[best]) / CLK_TCK ))
         if [ "$age" -lt "$EVICT_MIN_AGE" ]; then
-            log_ceiling_event "not evicting: the oldest mount $mp is ${age}s old, younger than ${EVICT_MIN_AGE}s"
+            log_ceiling_event "not evicting: the oldest mount ${mps[$best]} is ${age}s old, younger than ${EVICT_MIN_AGE}s"
+            # 自分と同じマウントポイントの古いプロセスも含めた最古から時刻を決める（早めに倒す）
+            save_next_evict "$((oldest + EVICT_MIN_AGE * CLK_TCK))"
             break
         fi
-        if evict_one "$mp" "$pid" "$start"; then
+        if evict_one "${mps[$best]}" "${pids[$best]}" "${starts[$best]}"; then
             evicted=$((evicted + 1))
-            log_ceiling_event "evicted $mp to admit $MOUNTPOINT"
+            log_ceiling_event "evicted ${mps[$best]} to admit $MOUNTPOINT"
         fi
-    done < <(
-        for pid in $(pgrep -x gocryptfs 2>/dev/null || true); do
-            [ -r "/proc/$pid/stat" ] || continue
-            start="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')"
-            [ -n "$start" ] || continue
-            # cmdline は NUL 区切り。末尾側の .plain 引数がマウントポイントである。
-            line="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep '\.plain$' | tail -1)"
-            [ -n "$line" ] || continue
-            printf '%s %s %s\n' "$start" "$pid" "$line"
-        done | sort -n -k1,1
-    )
+        unset "starts[$best]" "pids[$best]" "mps[$best]"
+    done
 
     echo "$evicted"
 }
@@ -188,8 +269,13 @@ fi
 
 CURRENT_MOUNTS="$(count_gocryptfs_mounts)"
 if [ "${CURRENT_MOUNTS:-0}" -ge "$CEILING" ]; then
-    evict_oldest_mounts "$((CURRENT_MOUNTS - CEILING + 1))" >/dev/null
-    CURRENT_MOUNTS="$(count_gocryptfs_mounts)"
+    if saved_deadline_ahead; then
+        # 前回の走査で、どのマウントもまだ外せないと分かっている（上の NEXT_EVICT_FILE の注記）
+        log_ceiling_event "not evicting: no mount reaches ${EVICT_MIN_AGE}s for another ${WAIT_SECONDS}s (from the last scan)"
+    else
+        evict_oldest_mounts "$((CURRENT_MOUNTS - CEILING + 1))" >/dev/null
+        CURRENT_MOUNTS="$(count_gocryptfs_mounts)"
+    fi
 fi
 
 if [ "${CURRENT_MOUNTS:-0}" -ge "$CEILING" ]; then

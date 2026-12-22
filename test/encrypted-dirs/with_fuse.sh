@@ -115,6 +115,49 @@ rm -rf "$stub"
 check "the lock file is readable and writable by root only" bash -c "[ \"\$(stat -c %a /run/crypt-mount-ceiling.lock)\" = 600 ]"
 unmount_all
 
+# At the ceiling, a refusal costs a fixed number of processes, however many gocryptfs
+# processes run. Stand-in gocryptfs processes (a shell script of that name that sleeps,
+# with a .plain argument) add 60 entries to the scan. The PIDs given out between two
+# shells count the processes that one call started.
+for i in 1 2 3 4 5 6 7; do helper_mount "n$i" >/dev/null 2>&1 || true; done
+fake="$(mktemp -d)"
+printf '#!/bin/sh\nwhile :; do sleep 300; done\n' > "$fake/gocryptfs"
+chmod 755 "$fake/gocryptfs"
+for i in $(seq 1 60); do "$fake/gocryptfs" -q "$fake/f$i.encrypted" "$fake/f$i.plain" & done
+sleep 1
+pids_used() { local a b; a="$(sh -c 'echo $$')"; "$@" >/dev/null 2>&1 || true; b="$(sh -c 'echo $$')"; echo $((b - a)); }
+as_root rm -f /var/log/crypt-mount-ceiling.log /run/crypt-mount-next-evict
+first="$(pids_used as_root env CRYPT_EVICT_MIN_AGE_SECONDS=10 /sbin/mount.gocryptfs "$dir/n8.encrypted" "$dir/n8.plain" -o allow_other)"
+second="$(pids_used as_root env CRYPT_EVICT_MIN_AGE_SECONDS=10 /sbin/mount.gocryptfs "$dir/n8.encrypted" "$dir/n8.plain" -o allow_other)"
+echo "processes started by a refusal at the ceiling: first ${first}, second ${second}"
+cat /var/log/crypt-mount-ceiling.log
+check "a refusal at the ceiling starts few processes with 67 gocryptfs processes running" bash -c "[ $first -lt 60 ] && ! mountpoint -q '$dir/n8.plain'"
+check "the next refusal before the deadline does not scan the processes again" bash -c "[ $second -le $first ] && [ \"\$(grep -c 'not evicting: the oldest mount' /var/log/crypt-mount-ceiling.log)\" = 1 ] && [ \"\$(grep -c 'refused $dir/n8.plain' /var/log/crypt-mount-ceiling.log)\" = 2 ] && ! mountpoint -q '$dir/n8.plain'"
+check "the saved deadline is readable and writable by root only" bash -c "[ \"\$(stat -c %a /run/crypt-mount-next-evict)\" = 600 ]"
+as_root pkill -f "$fake/gocryptfs" || true
+as_root pkill -f "sleep 300" || true
+wait 2>/dev/null || true
+rm -rf "$fake"
+# Past the deadline nothing is refused from the saved deadline: the oldest is evicted.
+sleep 10
+as_root env CRYPT_EVICT_MIN_AGE_SECONDS=10 /sbin/mount.gocryptfs "$dir/n8.encrypted" "$dir/n8.plain" -o allow_other > /tmp/n8.log 2>&1 || cat /tmp/n8.log
+check "once the oldest mount is past the age, it is evicted although a deadline was saved" bash -c "mountpoint -q '$dir/n8.plain' && [ \"\$(grep -c 'evicted .* to admit $dir/n8.plain' /var/log/crypt-mount-ceiling.log)\" = 1 ]"
+# A saved deadline is used only on the boot that wrote it and only when it is no further
+# away than the age: one written on another boot, or one too far away, is ignored.
+now_ticks() { awk '{print $22}' /proc/self/stat; }
+hz="$(getconf CLK_TCK)"
+read -r boot < /proc/sys/kernel/random/boot_id
+as_root rm -f /var/log/crypt-mount-ceiling.log
+a="$(free_one)"
+printf 'another-boot 10 %s\n' "$(( $(now_ticks) + 5 * hz ))" | as_root tee /run/crypt-mount-next-evict >/dev/null
+as_root env CRYPT_EVICT_MIN_AGE_SECONDS=10 /sbin/mount.gocryptfs "$dir/$a.encrypted" "$dir/$a.plain" -o allow_other > /tmp/n8.log 2>&1 || cat /tmp/n8.log
+check "a deadline saved on another boot is ignored" bash -c "mountpoint -q '$dir/$a.plain'"
+b="$(free_one)"
+printf '%s 10 %s\n' "$boot" "$(( $(now_ticks) + 1000 * hz ))" | as_root tee /run/crypt-mount-next-evict >/dev/null
+as_root env CRYPT_EVICT_MIN_AGE_SECONDS=10 /sbin/mount.gocryptfs "$dir/$b.encrypted" "$dir/$b.plain" -o allow_other > /tmp/n8.log 2>&1 || cat /tmp/n8.log
+check "a deadline further away than the age is ignored" bash -c "mountpoint -q '$dir/$b.plain'"
+unmount_all
+
 # The direct map: one line for each .encrypted directory, when the kernel has autofs.
 if grep -q autofs /proc/filesystems; then
     # Git worktrees inside the repository and the excludePaths are left out.

@@ -99,6 +99,8 @@ code-server runs as `$UNAME` in `/home/$UNAME/$MDC_REPO_ROOT` with `--auth passw
 
 **Changed in 1.1.0:** at the ceiling, while every mount is younger than `evictMinAgeSeconds` (60 seconds by default), a new mount is refused instead of evicting the oldest. Right after a tool walked every `.plain` (an editor's file search, `rg --no-ignore`), a `.plain` you open can look empty for up to that long. Each refusal is logged to `/var/log/crypt-mount-ceiling.log` (kept to about 1 MiB, one older copy). Set `evictMinAgeSeconds` to `0` for the 1.0.0 behaviour. A repository that refers to `encrypted-dirs:1` without a lock file gets 1.1.0 at its next build. Git worktrees inside the repository are no longer mapped.
 
+**Fixed in 1.1.1:** a refusal at the ceiling no longer starts several processes for each running gocryptfs process. It reads `/proc` with shell builtins, and after it finds that no mount is old enough, it keeps the time when the oldest one will be in `/run/crypt-mount-next-evict`; until then, refusals do not read `/proc` at all. With about 100 mounts, one refusal used several hundred processes, so a tool walking every `.plain` past the ceiling could exhaust the container and its VM.
+
 | Variable on the container | Effect |
 | --- | --- |
 | `CRYPT_MOUNT_CEILING`, `CRYPT_EVICT_MIN_AGE_SECONDS` | Override the files above for the mount helper. A value that is not a whole number is logged and the file (or the default) is used. |
